@@ -1,4 +1,4 @@
-import type { Clip, SubtitleSegment } from '../../shared/types'
+import type { Clip, SubtitleSegment } from '../../../shared/types'
 
 export function computeKeepClips(
   duration: number,
@@ -8,7 +8,7 @@ export function computeKeepClips(
   const removed = new Set(removedSubIds)
   const cuts: [number, number][] = subtitles
     .filter((s) => removed.has(s.id))
-    .map((s) => [s.start, s.end])
+    .map((s) => [s.start, s.end] as [number, number])
     .sort((a, b) => a[0] - b[0])
 
   const merged: [number, number][] = []

@@ -1,11 +1,11 @@
 import { spawn } from 'child_process'
-import { path as ffmpegStaticPath } from 'ffmpeg-static'
+import ffmpegStatic from 'ffmpeg-static'
 import { existsSync, writeFileSync } from 'fs'
 import { join, dirname } from 'path'
 import type { Clip, ExportOptions, MousePoint, ProjectMeta, SubtitleSegment } from '../shared/types'
 
 function resolveFfmpeg(): string {
-  const p = (ffmpegStaticPath as unknown as string) || ''
+  const p = (ffmpegStatic as unknown as string) || ''
   if (p && existsSync(p)) return p
   return 'ffmpeg'
 }
