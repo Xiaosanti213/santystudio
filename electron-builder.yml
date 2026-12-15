@@ -1,0 +1,39 @@
+appId: com.santystudio.app
+productName: SantyStudio
+directories:
+  buildResources: build
+  output: release
+files:
+  - out/**/*
+  - package.json
+asarUnpack:
+  - node_modules/ffmpeg-static/**/*
+
+mac:
+  category: public.app-category.video
+  target:
+    - target: dmg
+      arch:
+        - arm64
+        - x64
+  icon: build/icon.icns
+  hardenedRuntime: true
+  gatekeeperAssess: false
+  entitlements: build/entitlements.mac.plist
+  entitlementsInherit: build/entitlements.mac.plist
+  extendInfo:
+    NSCameraUsageDescription: SantyStudio 需要摄像头权限以录制画中画视频。
+    NSMicrophoneUsageDescription: SantyStudio 需要麦克风权限以录制讲解语音。
+    NSScreenCaptureUsageDescription: SantyStudio 需要屏幕录制权限以捕获屏幕内容。
+    NSAppleEventsUsageDescription: SantyStudio 需要辅助功能权限以记录鼠标轨迹与点击。
+
+dmg:
+  writeUpdateInfo: false
+
+win:
+  target: nsis
+  icon: build/icon.ico
+
+linux:
+  target: AppImage
+  category: AudioVideo
