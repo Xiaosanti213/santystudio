@@ -7,6 +7,7 @@ import {
   appendChunk,
   cancelSession,
   pauseSession,
+  reportEncoderStart,
   resumeSession,
   startSession,
   stopSession
@@ -78,6 +79,17 @@ export function registerIpcHandlers(): void {
   )
   ipcMain.on('record:cameraChunk', (_e, sessionId: string, chunk: ArrayBuffer) =>
     appendCameraChunk(sessionId, chunk)
+  )
+  // Renderer reports the wall-clock instant each MediaRecorder began emitting
+  // frames (right after rec.start()), on the same Unix-epoch clock the main
+  // process used for the session `startedAt`. The main process turns this into
+  // the startup offset that re-anchors cursor/clicks/keys and aligns the camera
+  // PiP to the picture. Fire-and-forget; the offset is also persisted to the
+  // session marker so crash recovery stays aligned.
+  ipcMain.on(
+    'record:encoderStarted',
+    (_e, sessionId: string, source: 'screen' | 'camera', ts: number) =>
+      reportEncoderStart(sessionId, source, ts)
   )
   ipcMain.handle('record:stop', async (_e, sessionId: string) => stopSession(sessionId))
   ipcMain.handle('record:pause', (_e, sessionId: string) => pauseSession(sessionId))

@@ -324,6 +324,13 @@ export default function Recorder(): JSX.Element {
         }
       }
       rec.start(500)
+      // Sample the wall clock the instant the screen encoder starts emitting
+      // frames (its PTS=0 origin) and report it to the main process. The main
+      // process set the tracker anchor (`startedAt`) when startRecord returned,
+      // which is a few ms earlier; offset = this ts - startedAt re-anchors the
+      // cursor/clicks/keys timeline to the picture. Both sides use Date.now()
+      // (Unix epoch, ms) so the difference is directly comparable.
+      window.api.reportEncoderStart(sessionId, 'screen', Date.now())
       mediaRef.current = rec
 
       if (camStream) {
@@ -334,6 +341,10 @@ export default function Recorder(): JSX.Element {
           }
         }
         camRec.start(500)
+        // The camera encoder starts its own PTS=0 a moment after the screen
+        // encoder; reporting it lets the main process rebasing the camera clip
+        // forward so the PiP lines up with the main picture.
+        window.api.reportEncoderStart(sessionId, 'camera', Date.now())
         camMediaRef.current = camRec
       }
 

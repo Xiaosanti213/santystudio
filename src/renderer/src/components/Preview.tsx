@@ -30,6 +30,7 @@ import {
   arrowPolygon
 } from '../../../shared/annotations'
 import { keepClipAtSource, nextKeepStartAfter, clipSourceEnd, sourceToEditedTime } from '../lib/clips'
+import { clampTransitionDuration, baseToTransitioned, hitTransition } from '../../../shared/transitions'
 
 interface Props {
   src: string
@@ -68,6 +69,7 @@ interface Props {
   voiceVolume?: number
   fadeIn?: number
   fadeOut?: number
+  transitionDuration?: number
   zoomKeyframes?: ZoomKeyframe[]
   editingMasks?: boolean
   selectedMask?: number | null
@@ -141,6 +143,7 @@ export default function Preview(props: Props): JSX.Element {
   const containerRef = useRef<HTMLDivElement>(null)
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const mainRef = useRef<HTMLVideoElement>(null)
+  const main2Ref = useRef<HTMLVideoElement>(null)
   const camRef = useRef<HTMLVideoElement>(null)
   const musicRef = useRef<HTMLAudioElement>(null)
   const audioCtxRef = useRef<AudioContext | null>(null)
@@ -180,6 +183,34 @@ export default function Preview(props: Props): JSX.Element {
   const lastSetRef = useRef(0)
   const propsRef = useRef(props)
   propsRef.current = props
+  const syncMusicRef = useRef<() => void>(() => {})
+  // Pin background music to the transitioned (post-cut, post-dissolve) playhead.
+  // In the export the track loops from t=0 over transitionedDuration (ffmpeg
+  // stream_loop + atrim=duration=editedDuration where editedDuration is already
+  // the compressed length), so transitioned time T maps to T % trackDuration.
+  // This is kept independent of the video seek below: a manual scrub must land
+  // the music on the transitioned position instead of resetting to 0, and it
+  // must not wait for the 200ms video-seek throttle. A small circular-distance
+  // guard avoids fighting the element's own clock during smooth playback.
+  syncMusicRef.current = (): void => {
+    const a = musicRef.current
+    if (!a) return
+    const p = propsRef.current
+    const md = a.duration
+    const editedT = sourceToEditedTime(p.currentTime, p.clips)
+    const transDur = clampTransitionDuration(p.clips, p.transitionDuration)
+    const transT = baseToTransitioned(editedT, p.clips, transDur)
+    // Metadata not loaded yet: the onLoadedMetadata handler re-runs this, so
+    // the seek is not silently dropped and the track does not snap back to 0.
+    if (!Number.isFinite(md) || md <= 0) return
+    const target = transT % md
+    let diff = a.currentTime - target
+    // Fold into [-md/2, md/2] so a natural loop wrap is never treated as drift.
+    diff = diff - md * Math.round(diff / md)
+    if (Math.abs(diff) > 0.2) {
+      try { a.currentTime = target } catch { /* element not seekable yet */ }
+    }
+  }
   const durRef = useRef(0)
   const maskDragRef = useRef<
     | { mode: 'create'; x0: number; y0: number }
@@ -323,23 +354,20 @@ export default function Preview(props: Props): JSX.Element {
 
   useEffect(() => {
     const v = mainRef.current
-    const a = musicRef.current
     if (!v) return
     if (Math.abs(v.currentTime - props.currentTime) > 0.25 && Date.now() - lastSetRef.current > 200) {
       lastSetRef.current = Date.now()
       v.currentTime = props.currentTime
-      // Mirror the export: the music track loops to fill the edited timeline
-      // from t=0, so on a scrub it must land on the edited playhead position
-      // (wrapped by the track length) instead of resetting to the start.
-      if (a) {
-        const editedT = sourceToEditedTime(props.currentTime, props.clips)
-        try {
-          const md = a.duration
-          a.currentTime = Number.isFinite(md) && md > 0 ? editedT % md : editedT
-        } catch { /* metadata not loaded yet */ }
-      }
     }
   }, [props.currentTime])
+
+  // Reposition background music whenever the playhead moves or the clip set
+  // changes (which remaps source→edited coordinates). Intentionally separate
+  // from the video seek above and unthrottled, so a manual scrub lands the
+  // music on the edited position instead of resetting to the start.
+  useEffect(() => {
+    syncMusicRef.current()
+  }, [props.currentTime, props.clips])
 
   // Lazily build a tiny Web Audio graph: the voice video feeds an AnalyserNode
   // (the ducking key) and still reaches the speakers. Built only once, on the
@@ -479,13 +507,25 @@ export default function Preview(props: Props): JSX.Element {
       const cam = camRef.current
       const p = propsRef.current
 
-      // Fade envelope on the edited (post-cut) timeline. The export applies
-      // fade/afade after concat, where t runs from 0 on the edited timeline, so
-      // the source-time playhead must be remapped first — otherwise fades drift
-      // as soon as anything is cut. Shared pure curve with the export (fadeFactor
-      // + clampFadeDurations).
+      // Resolve cross-dissolve state for this frame first: every downstream
+      // envelope (fade, music duck) runs on the transitioned axis in the export,
+      // so they must here too. The playhead runs on the raw source timeline; map
+      // source → edited (base) → transitioned, then ask the shared pure module
+      // whether we sit inside a dissolve window. That same module drives the
+      // export's xfade/acrossfade, so the preview mix is frame-aligned with the
+      // output. When transitionDuration is 0 every call is identity and
+      // `dissolve` stays null — the existing hard-cut draw path is untouched.
       const editedT = sourceToEditedTime(s.currentTime, p.clips)
-      const fade = fadeFactor(editedT, p.editedDuration, p.fadeIn ?? 0, p.fadeOut ?? 0)
+      const transDur = clampTransitionDuration(p.clips, p.transitionDuration)
+      const transT = baseToTransitioned(editedT, p.clips, transDur)
+      const dissolve = hitTransition(transT, p.clips, transDur)
+      const dissolveFade = dissolve ? 1 - dissolve.progress : 1
+
+      // Fade envelope on the transitioned (post-cut, post-dissolve) timeline,
+      // matching the export where fade/afade run after xfade against
+      // transitionedDuration (ffmpeg.ts). p.editedDuration is passed in as the
+      // transitioned length so fadeOut's start lines up with the real tail.
+      const fade = fadeFactor(transT, p.editedDuration, p.fadeIn ?? 0, p.fadeOut ?? 0)
 
       // Music volume = user level × live sidechain ducking × global fade. The
       // export runs afade on the final mix (music + voice together), so the
@@ -508,8 +548,10 @@ export default function Preview(props: Props): JSX.Element {
       }
 
       // Voice volume + fade envelope drives the gain node when the Web Audio
-      // graph is up, otherwise the element's master volume.
-      const voiceGainVal = (p.voiceVolume ?? 1) * fade
+      // graph is up, otherwise the element's master volume. During a dissolve
+      // the outgoing clip's audio fades out in lockstep with its picture; the
+      // export does a true acrossfade, here we approximate by ducking main.
+      const voiceGainVal = (p.voiceVolume ?? 1) * fade * dissolveFade
       if (graphReadyRef.current && voiceGainRef.current) {
         voiceGainRef.current.gain.value = voiceGainVal
       } else if (main) {
@@ -530,6 +572,40 @@ export default function Preview(props: Props): JSX.Element {
           try { main.pause(); main.currentTime = lastEnd } catch {}
         }
         return
+      }
+
+      // During a dissolve the head `D` seconds of every incoming clip (except
+      // the first) are overlapped with the outgoing tail, so the raw source
+      // video must never play them standalone — otherwise the preview would be
+      // (n-1)*D longer than the export and the playhead would desync. Jump main
+      // past each consumed head onto the transitioned-axis continuation, exactly
+      // as the export's xfade collapses that region onto the seam.
+      if (main && transDur > 0 && p.clips.length > 1) {
+        const keep = keepClipAtSource(main.currentTime, p.clips)
+        if (keep) {
+          const idx = p.clips.indexOf(keep)
+          if (idx > 0) {
+            const headEnd = keep.sourceStart + transDur
+            if (main.currentTime < headEnd - 1e-3) {
+              try { main.currentTime = headEnd } catch {}
+            }
+          }
+        }
+      }
+
+      // Keep the seek-only secondary decoder pinned to the incoming-clip head
+      // frame for the current dissolve. It is never played; its currentTime is
+      // rewritten every frame to toBaseT so the blended frame matches the
+      // export's xfade sample exactly.
+      const main2 = main2Ref.current
+      if (main2 && dissolve) {
+        const toClip = p.clips[dissolve.toIndex]
+        if (toClip) {
+          const srcT = toClip.sourceStart + (dissolve.toBaseT - toClip.start)
+          if (Math.abs(main2.currentTime - srcT) > 0.03) {
+            try { main2.currentTime = srcT } catch {}
+          }
+        }
       }
 
       const cw = canvas.width / dpr
@@ -619,17 +695,34 @@ export default function Preview(props: Props): JSX.Element {
           const weights = MOTION_BLUR_WEIGHTS
           for (let i = 0; i < weights.length; i++) {
             const idx = (mbIdxRef.current + i) % 3
-            ctx.globalAlpha = weights[i]
+            ctx.globalAlpha = weights[i] * dissolveFade
             ctx.drawImage(bufs[idx], vx, vy, vw, vh)
           }
           ctx.globalAlpha = 1
         } else {
           ctx.save()
+          ctx.globalAlpha = dissolveFade
           ctx.translate(vx + zoom.cx * vw, vy + zoom.cy * vh)
           ctx.scale(zoom.zoom, zoom.zoom)
           ctx.drawImage(frameImg, -zoom.cx * vw, -zoom.cy * vh, vw, vh)
           ctx.restore()
+          ctx.globalAlpha = 1
         }
+      }
+
+      // Incoming-clip frame blended over the outgoing frame during a dissolve.
+      // Drawn at alpha = progress; main above is drawn at 1 - progress, so the
+      // two layers sum to 1 and reproduce xfade's additive crossfade. main2 is
+      // seek-only (pinned to toBaseT earlier), so this frame is sample-aligned
+      // with the export even while scrubbing.
+      if (main2 && main2.readyState >= 2 && dissolve) {
+        ctx.save()
+        ctx.globalAlpha = dissolve.progress
+        ctx.translate(vx + zoom.cx * vw, vy + zoom.cy * vh)
+        ctx.scale(zoom.zoom, zoom.zoom)
+        ctx.drawImage(main2, -zoom.cx * vw, -zoom.cy * vh, vw, vh)
+        ctx.restore()
+        ctx.globalAlpha = 1
       }
 
       // masks (in WxH output-frame space -> letterbox rect)
@@ -1275,11 +1368,19 @@ export default function Preview(props: Props): JSX.Element {
         onError={() => props.onVideoError?.()}
         style={{ display: 'none' }}
       />
+      <video
+        ref={main2Ref}
+        src={toMediaUrl(props.src)}
+        muted
+        playsInline
+        preload="auto"
+        style={{ display: 'none' }}
+      />
       {props.cameraSrc && (
         <video ref={camRef} src={toMediaUrl(props.cameraSrc)} muted playsInline style={{ display: 'none' }} />
       )}
       {props.musicSrc && (
-        <audio ref={musicRef} src={toMediaUrl(props.musicSrc)} loop style={{ display: 'none' }} />
+        <audio ref={musicRef} src={toMediaUrl(props.musicSrc)} loop onLoadedMetadata={() => syncMusicRef.current()} style={{ display: 'none' }} />
       )}
     </div>
   )

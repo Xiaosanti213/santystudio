@@ -9,6 +9,7 @@ import type {
   ProjectMeta,
   RecordOptions
 } from '../shared/types'
+import type { EncoderSource } from '../shared/recording-time'
 import type { GifOptions } from '../main/ffmpeg'
 import type { HotkeyRegistrationResult } from '../main/hotkeys'
 import type { HotkeyAction } from '../shared/hotkeys'
@@ -28,6 +29,13 @@ const api = {
     ipcRenderer.send('record:chunk', sessionId, chunk),
   sendCameraChunk: (sessionId: string, chunk: ArrayBuffer): void =>
     ipcRenderer.send('record:cameraChunk', sessionId, chunk),
+  // Report the wall-clock instant a MediaRecorder began emitting frames (right
+  // after rec.start()) so the main process can compute the startup offset that
+  // re-anchors cursor/clicks/keys and aligns the camera PiP to the picture.
+  // `ts` must be on the Unix-epoch millisecond clock (Date.now()), matching the
+  // main process's session anchor, so the difference is directly comparable.
+  reportEncoderStart: (sessionId: string, source: EncoderSource, ts: number): void =>
+    ipcRenderer.send('record:encoderStarted', sessionId, source, ts),
   stopRecord: (sessionId: string): Promise<ProjectMeta> =>
     ipcRenderer.invoke('record:stop', sessionId),
   pauseRecord: (sessionId: string): Promise<boolean> => ipcRenderer.invoke('record:pause', sessionId),

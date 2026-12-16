@@ -8,6 +8,7 @@ import { registerMediaScheme, setupMediaProtocol } from './protocol'
 import { configFromSettings, registerRecordHotkeys, unregisterRecordHotkeys } from './hotkeys'
 import { loadSettings } from './settings'
 import { finalizeActiveSessionsForQuit, hasActiveSession, recoverOrphanedSessions } from './recorder'
+import { initAutoUpdater } from './updater'
 import type { HotkeyAction } from '../shared/hotkeys'
 
 registerMediaScheme()
@@ -80,6 +81,9 @@ app.whenReady().then(() => {
   // callback can reach the renderer. Failures (e.g. permission denied on macOS)
   // are surfaced to the user through settings:hotkeyStatus.
   registerRecordHotkeys(configFromSettings(loadSettings()), sendHotkeyAction)
+  // Staggered internally; skips dev and unpackaged builds. A failed or
+  // unavailable update check never disrupts launch or a recording session.
+  initAutoUpdater()
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow()

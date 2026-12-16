@@ -548,6 +548,65 @@ test('cursor renders centered at the sampled mouse position (preview/export pixe
   assert.ok(Math.abs(cy - 60) < 1.5, `cursor y should be ~60, got ${cy.toFixed(2)}`)
 })
 
+test('click ripple first appears on the click frame within <1 frame (offset alignment)', { timeout: 180000 }, async () => {
+  // This is the end-to-end mirror of the startup-offset fix: the cursor/click
+  // timeline is re-anchored to the video's PTS=0, so a click at t=500ms must
+  // render its ripple on frame 15 (the 0.5s frame at 30fps) and not a frame
+  // earlier. A pure-black source isolates the ripple as the only bright pixels.
+  const black = join(dir, 'black-ripple-align-src.mp4')
+  runFfmpeg([
+    '-f', 'lavfi', '-i', 'color=c=black:s=320x240:d=1:r=30',
+    '-pix_fmt', 'yuv420p', '-y', black
+  ])
+  const out = join(dir, 'out-ripple-align.mp4')
+  // Single click at exactly 500ms = frame-15 boundary at 30fps. Cursor effects
+  // only (no spotlight/trail/custom cursor) so bright pixels are the ripple.
+  const meta = {
+    ...makeMeta(),
+    videoPath: black,
+    mouse: [{ t: 500, x: 0.5, y: 0.5, click: 'left' as const }]
+  }
+  const opts = {
+    ...makeOptions(out),
+    cursorEffects: true,
+    cursorSpotlight: false,
+    cursorTrail: false,
+    customCursor: false
+  }
+  await exportVideo(meta, opts)
+  assert.ok(existsSync(out), 'output file should exist')
+
+  const W = 320, H = 240
+  const decodeAt = (t: number): Buffer => {
+    const r = spawnSync(bin, [
+      '-hide_banner', '-i', out, '-ss', String(t), '-vframes', '1',
+      '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'
+    ], { windowsHide: true, maxBuffer: 64 * 1024 * 1024 })
+    assert.equal(r.status, 0, `frame decode at t=${t}s should succeed`)
+    const buf = r.stdout as Buffer
+    assert.ok(buf.length >= W * H * 3, `raw frame should be ${W * H * 3} bytes, got ${buf.length}`)
+    return buf.slice(0, W * H * 3)
+  }
+  const maxBright = (buf: Buffer): number => {
+    let m = 0
+    for (let dy = -24; dy <= 24; dy++) {
+      for (let dx = -24; dx <= 24; dx++) {
+        const i = ((120 + dy) * W + (160 + dx)) * 3
+        m = Math.max(m, Math.max(buf[i], buf[i + 1], buf[i + 2]))
+      }
+    }
+    return m
+  }
+  // At 30fps frame 14 starts at 0.4667s and frame 15 starts at exactly 0.5s.
+  // The click at t=0.5 lands on frame 15, so the ripple must be visible there
+  // and absent on frame 14 — i.e. it first appears within <1 frame of the
+  // click timestamp (the transition spans exactly one frame boundary).
+  const beforeClick = maxBright(decodeAt(0.46))
+  const atClick = maxBright(decodeAt(0.5))
+  assert.ok(beforeClick < 30, `ripple must be absent the frame before the click, max=${beforeClick}`)
+  assert.ok(atClick > 100, `ripple must be visible on the click frame, max=${atClick}`)
+})
+
 test('export with a blur-fill background canvas does not fail', { timeout: 180000 }, async () => {
   const out = join(dir, 'out-blurfill.mp4')
   const opts = {

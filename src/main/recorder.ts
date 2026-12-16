@@ -12,7 +12,11 @@ import {
 import { join } from 'path'
 import ffmpegStatic from 'ffmpeg-static'
 import { projectsDir, recordingsDir } from './paths'
-import { applyTimelineOffset, computeStartupOffset } from '../shared/recording-time'
+import {
+  applyTimelineOffset,
+  computeStartupOffset,
+  type EncoderSource
+} from '../shared/recording-time'
 import {
   pauseMouseTracking,
   resolveBounds,
@@ -26,9 +30,7 @@ import { saveProject } from './store'
 import { normalizeProject } from '../shared/defaults'
 import type { KeyPressEvent, MousePoint, ProjectMeta, RecordOptions } from '../shared/types'
 
-// Which renderer encoder reported its start. The screen encoder is the output
-// timeline anchor; the camera encoder is aligned relative to it.
-export type EncoderSource = 'screen' | 'camera'
+export type { EncoderSource }
 
 interface ActiveSession {
   id: string
@@ -44,6 +46,10 @@ interface ActiveSession {
   // null until the renderer reports it (right after rec.start()). Used to
   // derive both the mouse/key startup offset and the camera's relative offset.
   videoStartTs: number | null
+  // Wall-clock instant the camera MediaRecorder produced its PTS=0 frame, or
+  // null until reported. Stored independently of screen so the camera/screen
+  // IPC reports can arrive in either order without losing the alignment.
+  cameraStartTs: number | null
   // ms to subtract from every mouse/key `t` at finalize so the tracked timeline
   // is re-anchored to the screen video's PTS=0. 0 until the first report.
   videoOffset: number
@@ -95,6 +101,7 @@ export function startSession(options: RecordOptions): { sessionId: string } {
     options,
     paused: false,
     videoStartTs: null,
+    cameraStartTs: null,
     videoOffset: 0,
     cameraOffset: 0
   }
@@ -133,10 +140,18 @@ export function reportEncoderStart(sessionId: string, source: EncoderSource, ts:
   if (source === 'screen') {
     s.videoStartTs = ts
     s.videoOffset = computeStartupOffset(s.startedAt, ts)
-  } else if (s.videoStartTs !== null) {
-    // Camera origin relative to the screen origin; both sampled in the renderer
-    // back-to-back, so this is the gap between the two encoders' PTS=0.
-    s.cameraOffset = Math.max(0, ts - s.videoStartTs)
+  } else {
+    s.cameraStartTs = ts
+  }
+  // Both encoder origins must be known before the camera can be aligned to the
+  // screen; either report may arrive first, so recompute whenever the set
+  // becomes complete.
+  if (s.videoStartTs !== null && s.cameraStartTs !== null) {
+    // Gap between the two encoders' PTS=0 (both sampled in the renderer
+    // back-to-back on the same wall clock); clamp at 0 — the screen is always
+    // the timeline anchor and a negative gap would mean the camera started
+    // first, which we cannot represent by delaying it.
+    s.cameraOffset = Math.max(0, s.cameraStartTs - s.videoStartTs)
   }
   writeSessionMarker(s)
 }
@@ -171,12 +186,41 @@ export function resumeSession(sessionId: string): boolean {
   return true
 }
 
+/**
+ * Rewrite a camera clip's container timestamps so its PTS=0 is shifted forward
+ * by `offsetMs`, aligning the camera's first encoded frame with the screen
+ * clip's first frame (the screen and camera MediaRecorders each start at their
+ * own wall-clock instant). Stream copy (-c copy) means no re-encode: fast and
+ * lossless, only timestamps change. Returns false on any failure so the caller
+ * falls back to the un-rebased clip (graceful degradation, never breaks export).
+ */
+function rebaseCameraPts(src: string, dst: string, offsetMs: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const child = spawn(
+      ffmpegBin(),
+      ['-y', '-i', src, '-c', 'copy', '-output_ts_offset', (offsetMs / 1000).toFixed(3), dst],
+      { windowsHide: true }
+    )
+    let errored = false
+    child.on('error', () => { errored = true })
+    child.on('close', (code) => {
+      if (errored || code !== 0 || !existsSync(dst)) {
+        rmSync(dst, { force: true })
+        resolve(false)
+        return
+      }
+      resolve(true)
+    })
+  })
+}
+
 /** Transcode screen (and camera) WebM to MP4 and probe the resulting main video. */
 async function finalizeFiles(
   dir: string,
   webmPath: string,
   cameraPath: string | null,
-  crop: RecordOptions['crop']
+  crop: RecordOptions['crop'],
+  cameraOffset: number
 ): Promise<{ videoPath: string; info: VideoInfo; cameraMp4?: string }> {
   const mp4Path = join(dir, 'capture.mp4')
   try {
@@ -191,6 +235,13 @@ async function finalizeFiles(
     cameraMp4 = join(dir, 'camera.mp4')
     try {
       await transcodeToMp4(cameraPath, cameraMp4)
+      // Rebase the camera PTS forward so the PiP lines up with the main
+      // picture. Only worth a remux when the screen/camera encoder-start gap is
+      // measurable (>=1ms); a failed rebasing falls back to the raw clip.
+      if (cameraOffset >= 1) {
+        const aligned = join(dir, 'camera-aligned.mp4')
+        if (await rebaseCameraPts(cameraMp4, aligned, cameraOffset)) cameraMp4 = aligned
+      }
     } catch {
       cameraMp4 = cameraPath
     }
@@ -265,15 +316,28 @@ async function finalizeActiveSession(s: ActiveSession): Promise<ProjectMeta> {
     if (s.options.keyTracking) resumeKeyTracking(s.id)
   }
   active.delete(s.id)
-  const mouse = s.options.mouseTracking ? stopMouseTracking(s.id) : []
-  const keys = s.options.keyTracking ? stopKeyTracking(s.id) : []
+  // Re-anchor the tracked timelines to the picture's PTS=0 (the instant
+  // rec.start() fired in the renderer) by subtracting the startup offset. Both
+  // mouse and keys were stamped against the same session `startedAt`, so one
+  // offset corrects both. The pause offset was already folded into each `t` by
+  // the trackers, and it cancels cleanly here (see applyTimelineOffset).
+  const offset = s.videoOffset
+  const mouse = applyTimelineOffset(
+    s.options.mouseTracking ? stopMouseTracking(s.id) : [],
+    offset
+  )
+  const keys = applyTimelineOffset(
+    s.options.keyTracking ? stopKeyTracking(s.id) : [],
+    offset
+  )
   await new Promise<void>((resolve) => s.stream.end(resolve))
   if (s.cameraStream) await new Promise<void>((resolve) => s.cameraStream!.end(resolve))
   const { videoPath, info, cameraMp4 } = await finalizeFiles(
     s.dir,
     s.webmPath,
     s.cameraPath,
-    s.options.crop
+    s.options.crop,
+    s.cameraOffset
   )
   return persistSessionMeta({
     id: s.id,
@@ -352,19 +416,33 @@ export async function recoverOrphanedSessions(): Promise<void> {
       continue
     }
     try {
+      const videoOffset = persisted.videoOffset ?? 0
+      const cameraOffset = persisted.cameraOffset ?? 0
+      // Sidecars left by a crashed session hold uncorrected timestamps (stamped
+      // against `startedAt`); apply the same startup offset a live finalize
+      // would so the recovered cursor/clicks line up with the picture too.
+      const mouse = applyTimelineOffset(
+        tryReadSidecar<MousePoint[]>(join(dir, 'mouse.json'), []),
+        videoOffset
+      )
+      const keys = applyTimelineOffset(
+        tryReadSidecar<KeyPressEvent[]>(join(dir, 'keys.json'), []),
+        videoOffset
+      )
       const { videoPath, info, cameraMp4 } = await finalizeFiles(
         dir,
         webmPath,
         cameraPath,
-        persisted.options.crop
+        persisted.options.crop,
+        cameraOffset
       )
       persistSessionMeta({
         id: dirName,
         dir,
         startedAt: persisted.startedAt,
         options: persisted.options,
-        mouse: tryReadSidecar<MousePoint[]>(join(dir, 'mouse.json'), []),
-        keys: tryReadSidecar<KeyPressEvent[]>(join(dir, 'keys.json'), []),
+        mouse,
+        keys,
         videoPath,
         info,
         cameraMp4
