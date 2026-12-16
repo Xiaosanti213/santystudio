@@ -95,12 +95,24 @@ const KEY_LABELS: Record<number, string> = {
 
 const MODIFIER_KEYCODES = new Set<number>([29, 3613, 56, 3640, 42, 54, 3675, 3676])
 
+const PRINTABLE_KEYCODES = new Set<number>([
+  2, 3, 4, 5, 6, 7, 8, 9, 10, 11,
+  16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 30, 31, 32, 33, 34, 35, 36,
+  37, 38, 39, 40, 41, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 55, 57,
+  71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 3637
+])
+
 export function isModifierKeycode(keycode: number): boolean {
   return MODIFIER_KEYCODES.has(keycode)
 }
 
 export function keycodeToLabel(keycode: number): string | null {
   return KEY_LABELS[keycode] ?? null
+}
+
+export function isPlainTextInput(input: KeydownInput): boolean {
+  if (input.ctrl || input.alt || input.meta) return false
+  return PRINTABLE_KEYCODES.has(input.keycode)
 }
 
 export interface KeyModifiers {

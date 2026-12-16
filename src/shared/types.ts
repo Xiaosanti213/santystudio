@@ -229,10 +229,17 @@ export interface ExportOptions {
   beauty: BeautyConfig
 }
 
+// Controls how aggressively global keypresses are captured during a recording.
+// `shortcuts` (default) only keeps modifier combos and functional/navigation
+// keys, never plain printable text — so passwords and typed content are never
+// written to disk. `all` records every key and may include sensitive input.
+export type KeyPrivacyMode = 'shortcuts' | 'all'
+
 export interface RecordOptions {
   audio: boolean
   mouseTracking: boolean
   keyTracking: boolean
+  keyPrivacyMode: KeyPrivacyMode
   customCursor: boolean
   fps: number
   camera: boolean

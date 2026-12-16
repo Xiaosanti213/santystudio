@@ -7,21 +7,25 @@ import { stopAllMouseTracking } from './mouse-tracker'
 import { registerMediaScheme, setupMediaProtocol } from './protocol'
 import { configFromSettings, registerRecordHotkeys, unregisterRecordHotkeys } from './hotkeys'
 import { loadSettings } from './settings'
+import { hasActiveSession } from './recorder'
 import type { HotkeyAction } from '../shared/hotkeys'
 
 registerMediaScheme()
 
 let mainWindow: BrowserWindow | null = null
 
-// Forward a global-hotkey press to the renderer. The window is shown + focused
-// first so the recording page (which holds the recording state) is guaranteed
-// to be mounted and can react; during an active recording the Recorder stays
-// mounted even while the user works in another app, so stop/pause hotkeys work
-// without switching back to the SantyStudio window.
+// Forward a global-hotkey press to the renderer. The root hotkey listener is
+// always mounted, so the action always has a receiver; the window only needs to
+// come forward when starting a fresh recording (no active session), where the
+// user must see the source picker. During an active recording the Recorder
+// stays mounted in the background, so pause/stop hotkeys reach it without
+// stealing focus from whatever the user is doing in another app.
 export function sendHotkeyAction(action: HotkeyAction): void {
   if (!mainWindow) return
-  mainWindow.show()
-  mainWindow.focus()
+  if (!hasActiveSession()) {
+    mainWindow.show()
+    mainWindow.focus()
+  }
   mainWindow.webContents.send('record:hotkey', action)
 }
 

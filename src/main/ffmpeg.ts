@@ -616,7 +616,15 @@ export async function exportVideo(
   if (effective.length === 0) {
     throw new Error('剪辑后没有剩余内容，无法导出')
   }
-  const editedDuration = effective.reduce((s, c) => s + (c.end - c.start), 0)
+  // Base edited duration = sum of clip lengths (no overlap). Cross-dissolves
+  // compress the timeline: each of the (n-1) dissolves overlaps
+  // `transitionDur` seconds, so the real output is shorter. `editedDuration`
+  // below is that compressed length and is what every downstream consumer
+  // targets (fades, music trim, cursor ASS, zoom resolution) — they all run on
+  // the transitioned axis. The per-series time compression right below uses the
+  // shared transitions module to retime every series onto this compressed axis.
+  const transitionDur = clampTransitionDuration(effective, options.transitionDuration)
+  const editedDuration = transitionedDuration(effective, transitionDur)
   const speed = clampSpeed(options.speed)
   const outDuration = outputDuration(editedDuration, speed)
 
@@ -624,13 +632,39 @@ export async function exportVideo(
   // punch a hole through the middle of the timeline. Shared with the preview.
   const fades = clampFadeDurations(editedDuration, options.fadeIn ?? 0, options.fadeOut ?? 0)
 
-  const mouse = remapPoints(meta.mouse, effective)
-  const keys = options.showKeypresses ? remapKeys(meta.keys, effective) : []
-  const subs = remapSubs(options.burnSubtitles ? meta.subtitles : [], effective)
-  const masks = remapMasks(options.masks || [], effective)
-  const annotations = remapAnnotations(options.annotations, effective)
-  const zoomKeys = remapZoomKeys(meta.zoomKeyframes, effective)
-  const chapters = remapChapters(meta.chapters || [], effective)
+  // Every remap* below maps source-time → base-edited-axis time. Compress those
+  // times onto the transitioned axis so cursor / keypresses / subtitles /
+  // masks / annotations / zoom / chapters all line up with the dissolved
+  // output instead of drifting forward by (n-1)*transitionDur. When
+  // transitionDur is 0 baseToTransitioned is identity and the arrays pass
+  // through untouched. mouse.t / keys.t are milliseconds; everything else is
+  // seconds, matching how each consumer reads them.
+  const compressT = (sec: number) => baseToTransitioned(sec, effective, transitionDur)
+  const mouse = remapPoints(meta.mouse, effective).map((p) => ({ ...p, t: compressT(p.t / 1000) * 1000 }))
+  const keys = (options.showKeypresses ? remapKeys(meta.keys, effective) : []).map((k) => ({
+    ...k,
+    t: compressT(k.t / 1000) * 1000
+  }))
+  const subs = remapSubs(options.burnSubtitles ? meta.subtitles : [], effective).map((s) => ({
+    ...s,
+    start: compressT(s.start),
+    end: compressT(s.end)
+  }))
+  const masks = remapMasks(options.masks || [], effective).map((m) => ({
+    ...m,
+    start: compressT(m.start),
+    end: compressT(m.end)
+  }))
+  const annotations = remapAnnotations(options.annotations, effective).map((a) => ({
+    ...a,
+    start: compressT(a.start),
+    end: compressT(a.end)
+  }))
+  const zoomKeys = remapZoomKeys(meta.zoomKeyframes, effective).map((k) => ({ ...k, t: compressT(k.t) }))
+  const chapters = remapChapters(meta.chapters || [], effective).map((c) => ({
+    ...c,
+    start: compressT(c.start)
+  }))
 
   let hasAudio = true
   try {
@@ -664,16 +698,50 @@ export async function exportVideo(
     graph.push(`[0:v]trim=start=${c.sourceStart}:end=${srcEnd},setpts=PTS-STARTPTS[${v}];`)
   })
   const vList = effective.map((_, i) => `[v${i}]`).join('')
+  // Cross-dissolve (xfade) the video seams when transitions are enabled; the
+  // audio seams are cross-faded (acrossfade) in lockstep so A/V stays synced
+  // through every dissolve. With transitionDur === 0 we keep the original
+  // hard-cut concat path byte-for-byte — no behaviour change for projects that
+  // don't opt in.
+  const useDissolve = transitionDur > 0 && effective.length >= 2
+  const offsets = useDissolve ? dissolveOffsets(effective, transitionDur) : []
+  if (useDissolve) {
+    // xfade's `offset` is the instant on the accumulating first input where the
+    // overlap begins — exactly the transitioned-axis window start that
+    // dissolveOffsets returns. Each clip was reset to PTS-STARTPTS by the trim
+    // above, so the chaining pattern is the documented xfade idiom.
+    let prev = 'v0'
+    for (let i = 1; i < effective.length; i++) {
+      const out = i === effective.length - 1 ? 'rawv' : `vx${i}`
+      graph.push(
+        `[${prev}][v${i}]xfade=transition=fade:duration=${transitionDur.toFixed(6)}:offset=${offsets[i - 1].toFixed(6)}[${out}];`
+      )
+      prev = out
+    }
+  } else {
+    graph.push(`${vList}concat=n=${effective.length}:v=1:a=0[rawv];`)
+  }
   if (hasAudio) {
     effective.forEach((c, i) => {
       const a = `a${i}`
       const srcEnd = c.sourceStart + (c.end - c.start)
       graph.push(`[0:a]atrim=start=${c.sourceStart}:end=${srcEnd},asetpts=PTS-STARTPTS[${a}];`)
     })
-    const aList = effective.map((_, i) => `[a${i}]`).join('')
-    graph.push(`${aList}concat=n=${effective.length}:v=0:a=1[rawa];`)
+    if (useDissolve) {
+      // acrossfade always overlaps the tail of the first input with the head of
+      // the second by `d` seconds — no offset needed, it lines up with xfade
+      // automatically because each input is trimmed to the same clip length.
+      let prev = 'a0'
+      for (let i = 1; i < effective.length; i++) {
+        const out = i === effective.length - 1 ? 'rawa' : `ax${i}`
+        graph.push(`[${prev}][a${i}]acrossfade=d=${transitionDur.toFixed(6)}:c1=tri:c2=tri[${out}];`)
+        prev = out
+      }
+    } else {
+      const aList = effective.map((_, i) => `[a${i}]`).join('')
+      graph.push(`${aList}concat=n=${effective.length}:v=0:a=1[rawa];`)
+    }
   }
-  graph.push(`${vList}concat=n=${effective.length}:v=1:a=0[rawv];`)
 
   // Voice track (after optional denoise / loudness normalisation). Applied on
   // the concatenated audio, entirely independent of the video stage and the

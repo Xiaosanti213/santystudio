@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useStore } from '../store/useStore'
-import type { ProjectMeta, SourceBounds } from '../../../shared/types'
+import type { KeyPrivacyMode, ProjectMeta, SourceBounds } from '../../../shared/types'
 import {
   createPauseState,
   pauseRecording,
@@ -15,6 +15,7 @@ import {
   normalizeRect,
   type Crop
 } from '../../../shared/region-mapping'
+import { registerRecordingController } from '../recording-controller'
 
 interface Source { id: string; name: string; thumbnail: string; bounds: SourceBounds }
 
@@ -45,6 +46,9 @@ export default function Recorder(): JSX.Element {
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([])
   const [cameraOn, setCameraOn] = useState(true)
   const [mouseTracking, setMouseTracking] = useState(true)
+  const [keyTracking, setKeyTracking] = useState(false)
+  const [keyPrivacyMode, setKeyPrivacyMode] = useState<KeyPrivacyMode>('shortcuts')
+  const keyConsentRef = useRef(false)
   const [cropEnabled, setCropEnabled] = useState(false)
   const [crop, setCrop] = useState({ x: 0, y: 0, w: 1280, h: 720 })
   // Bumped when the preview thumbnail loads or the window resizes, so the
@@ -92,6 +96,19 @@ export default function Recorder(): JSX.Element {
       .catch(() => {})
     return () => {
       if (countdownTimerRef.current) window.clearInterval(countdownTimerRef.current)
+      if (timerRef.current) window.clearInterval(timerRef.current)
+      // Unmounting while a session is live (view change, reload, window close):
+      // flush the encoders and ask the main process to finalize, so the file is
+      // complete and a project is created instead of leaving a truncated orphan.
+      // The main process also runs finalizeActiveSessionsForQuit as a backstop.
+      const sid = sessionRef.current
+      if (sid) {
+        try { mediaRef.current?.stop() } catch { /* already stopped */ }
+        try { camMediaRef.current?.stop() } catch { /* already stopped */ }
+        streamRef.current?.getTracks().forEach((t) => t.stop())
+        camStreamRef.current?.getTracks().forEach((t) => t.stop())
+        try { window.api.stopRecord(sid) } catch { /* main process may be gone */ }
+      }
     }
   }, [])
 
@@ -167,25 +184,6 @@ export default function Recorder(): JSX.Element {
     return () => window.removeEventListener('resize', onResize)
   }, [])
 
-  // Global hotkeys (registered by the main process) drive the same start/stop/
-  // pause/resume handlers as the on-screen buttons, so a user can start, pause
-  // and stop a recording from inside any other app. Depends on recording/paused
-  // so the closures read the live state (pause/resume guard on `paused`).
-  useEffect(() => {
-    if (typeof window.api?.onRecordHotkey !== 'function') return
-    const off = window.api.onRecordHotkey((action) => {
-      if (action === 'toggle-record') {
-        if (!recording) start()
-        else stop()
-      } else if (action === 'pause-record') {
-        if (!recording) return
-        if (paused) resume()
-        else pause()
-      }
-    })
-    return off
-  }, [recording, paused])
-
   const startDrag = (e: React.MouseEvent, mode: 'move' | 'resize'): void => {
     e.stopPropagation()
     e.preventDefault()
@@ -203,6 +201,20 @@ export default function Recorder(): JSX.Element {
       w: Math.round(b.w * 0.8),
       h: Math.round(b.h * 0.8)
     })
+  }
+
+  const toggleKeyTracking = (checked: boolean): void => {
+    if (checked && !keyConsentRef.current) {
+      const ok = window.confirm(
+        '开启「按键记录」后，录制期间会捕获全局键盘输入（包括其他应用中的按键）。\n\n' +
+          '默认隐私模式为「仅快捷键」：只记录 Ctrl / Alt / ⌘ 组合键、方向键、F1–F12 等，不会记录普通文字输入，因此不会捕获密码。\n\n' +
+          '如需记录全部按键，可在开启后于下方切换为「记录全部按键」，但该模式可能包含敏感输入，请谨慎使用。\n\n' +
+          '是否开启按键记录？'
+      )
+      if (!ok) return
+      keyConsentRef.current = true
+    }
+    setKeyTracking(checked)
   }
 
   const start = (): void => {
@@ -292,7 +304,8 @@ export default function Recorder(): JSX.Element {
       const { sessionId } = await window.api.startRecord({
         audio,
         mouseTracking,
-        keyTracking: mouseTracking,
+        keyTracking,
+        keyPrivacyMode,
         customCursor: cursorHidden,
         fps: 30,
         camera: !!camStream,
@@ -334,17 +347,45 @@ export default function Recorder(): JSX.Element {
       }, 500)
     } catch (e) {
       setErr(`录制失败：${String(e)}。Mac 上请在「系统设置 → 隐私与安全性 → 屏幕录制」中授权。`)
+      // If startRecord already created a main-process session but a later step
+      // (MediaRecorder construction/start, camera bring-up) failed, tear the
+      // session down so we do not leak write streams, mouse/key trackers, or an
+      // orphaned recording directory.
+      try { mediaRef.current?.stop() } catch { /* not running */ }
+      try { camMediaRef.current?.stop() } catch { /* not running */ }
+      streamRef.current?.getTracks().forEach((t) => t.stop())
+      camStreamRef.current?.getTracks().forEach((t) => t.stop())
+      if (sessionRef.current) {
+        try { window.api.cancelRecord(sessionRef.current) } catch { /* main gone */ }
+        sessionRef.current = null
+      }
+      mediaRef.current = null
+      camMediaRef.current = null
+      streamRef.current = null
+      camStreamRef.current = null
+      setRecording(false)
+      setPaused(false)
     }
   }
 
   const pause = async (): Promise<void> => {
-    if (!sessionRef.current || !mediaRef.current || paused) return
+    const rec = mediaRef.current
+    if (!sessionRef.current || !rec || paused) return
+    // MediaRecorder.pause is the only thing that actually freezes the encoded
+    // timeline. If it is missing or the encoder is not in a recordable state,
+    // freezing the math/main timelines anyway would permanently desync them
+    // from the video on resume — so refuse rather than corrupt the recording.
+    const canPause = typeof rec.pause === 'function' && rec.state === 'recording'
+    if (!canPause) {
+      setErr('当前环境不支持暂停录制，已继续录制。')
+      return
+    }
     // Freeze the local timer first, then tell the main process to freeze its
     // mouse/key timestamps, then halt the media encoders. Order keeps all three
     // timelines consistent around the pause boundary.
     pauseRecording(pauseStateRef.current, Date.now())
     try {
-      mediaRef.current.pause()
+      rec.pause()
       camMediaRef.current?.pause()
       await window.api.pauseRecord(sessionRef.current)
     } catch {
@@ -361,30 +402,57 @@ export default function Recorder(): JSX.Element {
       /* main process may already be gone */
     }
     resumeRecording(pauseStateRef.current, Date.now())
-    mediaRef.current?.resume()
-    camMediaRef.current?.resume()
+    if (mediaRef.current?.state === 'paused') mediaRef.current.resume()
+    if (camMediaRef.current?.state === 'paused') camMediaRef.current.resume()
     setPaused(false)
   }
 
   const stop = async (): Promise<void> => {
     if (timerRef.current) clearInterval(timerRef.current)
+    // Claim the session id up front: nulling the ref means the unmount cleanup
+    // (and any second stop) will no-op instead of double-finalizing.
+    const sid = sessionRef.current
+    sessionRef.current = null
     setBusy(true)
     try {
       mediaRef.current?.stop()
       camMediaRef.current?.stop()
       streamRef.current?.getTracks().forEach((t) => t.stop())
       camStreamRef.current?.getTracks().forEach((t) => t.stop())
-      if (sessionRef.current) {
-        const meta: ProjectMeta = await window.api.stopRecord(sessionRef.current)
+      if (sid) {
+        const meta: ProjectMeta = await window.api.stopRecord(sid)
         setProject(meta)
         setView('editor')
       }
     } finally {
+      mediaRef.current = null
+      camMediaRef.current = null
+      streamRef.current = null
+      camStreamRef.current = null
       setRecording(false)
       setPaused(false)
       setBusy(false)
     }
   }
+
+  // Expose this page's controls to the always-mounted root hotkey listener (see
+  // recording-controller.ts). A ref holds the latest closures/state so the
+  // controller is registered once on mount and never goes stale across renders.
+  const ctrlRef = useRef({ start, stop, pause, resume, recording, paused })
+  ctrlRef.current = { start, stop, pause, resume, recording, paused }
+
+  useEffect(
+    () =>
+      registerRecordingController({
+        start: () => ctrlRef.current.start(),
+        stop: () => ctrlRef.current.stop(),
+        pause: () => ctrlRef.current.pause(),
+        resume: () => ctrlRef.current.resume(),
+        isRecording: () => ctrlRef.current.recording,
+        isPaused: () => ctrlRef.current.paused
+      }),
+    []
+  )
 
   const fmt = (s: number): string => {
     const m = Math.floor(s / 60)
@@ -464,6 +532,14 @@ export default function Recorder(): JSX.Element {
               <input type="checkbox" checked={mouseTracking} onChange={(e) => setMouseTracking(e.target.checked)} /> 鼠标轨迹（自动缩放）
             </label>
             <label className="toggle-row" style={{ gap: 6 }}>
+              <input
+                type="checkbox"
+                checked={keyTracking}
+                onChange={(e) => toggleKeyTracking(e.target.checked)}
+              />{' '}
+              按键记录{keyTracking ? `（${keyPrivacyMode === 'shortcuts' ? '仅快捷键' : '全部按键'}）` : ''}
+            </label>
+            <label className="toggle-row" style={{ gap: 6 }}>
               <input type="checkbox" checked={countdownEnabled} onChange={(e) => setCountdownEnabled(e.target.checked)} /> 开始前倒计时 3 秒
             </label>
             <div style={{ marginLeft: 'auto' }}>
@@ -484,6 +560,27 @@ export default function Recorder(): JSX.Element {
       {!recording && systemAudio && (
         <div className="card" style={{ padding: 10, color: 'var(--muted)', fontSize: 12, lineHeight: 1.7 }}>
           Mac 无法直接捕获系统声音。请安装 <b>BlackHole</b>（brew install blackhole-2ch），在「音频 MIDI 设置」里把输出设为 BlackHole，然后在上方输入设备下拉中选择 BlackHole 即可录制系统声音。
+        </div>
+      )}
+
+      {!recording && keyTracking && (
+        <div className="card" style={{ padding: 12, fontSize: 12, lineHeight: 1.8 }}>
+          <div style={{ marginBottom: 6, color: 'var(--muted)' }}>
+            按键隐私：录制期间会捕获全局按键，选择记录范围：
+          </div>
+          <select
+            style={selectStyle}
+            value={keyPrivacyMode}
+            onChange={(e) => setKeyPrivacyMode(e.target.value as KeyPrivacyMode)}
+          >
+            <option value="shortcuts">仅快捷键（推荐）— 不记录普通文字 / 密码输入</option>
+            <option value="all">记录全部按键 — 可能包含敏感输入</option>
+          </select>
+          <div style={{ marginTop: 6, color: keyPrivacyMode === 'all' ? '#fca5a5' : 'var(--muted)' }}>
+            {keyPrivacyMode === 'shortcuts'
+              ? '仅记录 Ctrl / Alt / ⌘ 组合键、方向键、F1–F12、Enter、Tab、Backspace 等；字母、数字、符号等文字输入不会被写入录制文件，可避免捕获密码。'
+              : '将记录所有按键（含字母、数字、符号）。请勿在录制密码、银行卡号等敏感信息时使用此模式。'}
+          </div>
         </div>
       )}
 

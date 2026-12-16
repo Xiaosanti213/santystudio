@@ -6,6 +6,7 @@ import Recorder from './pages/Recorder'
 import Editor from './pages/Editor'
 import Settings from './pages/Settings'
 import ToastViewport from './components/Toast'
+import { dispatchHotkeyAction } from './recording-controller'
 
 export default function App(): JSX.Element {
   const view = useStore((s) => s.view)
@@ -18,6 +19,21 @@ export default function App(): JSX.Element {
     loadSettings()
     window.api.listProjects().catch(() => {})
   }, [loadSettings])
+
+  // Global hotkey listener lives at the root so it always has a receiver, even
+  // when the Recorder page is not mounted (Home/Editor). A "start" press with
+  // no active Recorder navigates to the recorder view; pause/stop are delegated
+  // to the mounted Recorder via the controller registry.
+  useEffect(() => {
+    if (typeof window.api?.onRecordHotkey !== 'function') return
+    const off = window.api.onRecordHotkey((action) => {
+      const handled = dispatchHotkeyAction(action)
+      if (!handled && action === 'toggle-record') {
+        setView('recorder')
+      }
+    })
+    return off
+  }, [setView])
 
   return (
     <div className="app">

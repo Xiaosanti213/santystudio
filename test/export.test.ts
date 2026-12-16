@@ -1153,3 +1153,99 @@ test('export with arrow and text annotations does not fail and leaves non-backgr
   }
   assert.ok(drawn, 'arrow/text annotations should leave non-background pixels in the export')
 })
+
+// --- Cross-dissolve transitions (xfade / acrossfade) ---
+// A 4s source split into a red half [0,2] and a blue half [2,4]. With a 1s
+// dissolve the output must compress to 3s: [0,1) red, [1,2) cross-fade
+// (purple blend), [2,3) blue. This exercises the real xfade filter chain and
+// the base→transitioned time compression in the live export pipeline.
+
+function isBlueish([r, g, b]: [number, number, number]): boolean {
+  return b > 160 && r < 100 && g < 100
+}
+function isPurpleBlend([r, g, b]: [number, number, number]): boolean {
+  return r > 80 && b > 80 && g < 90
+}
+
+function makeRedBlueSource(path: string): void {
+  runFfmpeg([
+    '-f', 'lavfi', '-i', 'color=c=red:duration=2:size=320x240:rate=30',
+    '-f', 'lavfi', '-i', 'color=c=blue:duration=2:size=320x240:rate=30',
+    '-filter_complex', '[0:v][1:v]concat=n=2:v=1:a=0[v]',
+    '-map', '[v]', '-pix_fmt', 'yuv420p', '-y', path
+  ])
+}
+
+test('export with cross-dissolve compresses the timeline and blends at the seam', { timeout: 180000 }, async () => {
+  const src = join(dir, 'rb-src.mp4')
+  makeRedBlueSource(src)
+  const clips: Clip[] = [
+    { id: 'red', sourceStart: 0, start: 0, end: 2 },
+    { id: 'blue', sourceStart: 2, start: 2, end: 4 }
+  ]
+  const meta: ProjectMeta = { ...makeMeta(), videoPath: src, duration: 4 }
+  const out = join(dir, 'out-dissolve.mp4')
+  await exportVideo(meta, { ...makeOptions(out), transitionDuration: 1 }, clips)
+  assert.ok(existsSync(out), 'dissolve output should exist')
+
+  // 4s base - 1s overlap = 3s transitioned output.
+  const d = ffmpegDuration(out)
+  assert.ok(Math.abs(d - 3) < 0.2, `expected ~3s compressed output, got ${d}s`)
+
+  const frames = ffmpegFrameCount(out)
+  assert.ok(frames > 80 && frames < 100, `expected ~90 frames (3s@30fps), got ${frames}`)
+
+  const W = 320, H = 240
+  const center = (b: Buffer) => pixelAt(b, W, W / 2, H / 2)
+
+  // Pure red region [0,1)
+  assert.ok(isRedish(center(decodeFrameRgb(out, 0.3, W, H))), 'frame at 0.3 should be red')
+  // Mid-dissolve [1,2) at 1.5 → equal blend of red+blue = purple
+  assert.ok(isPurpleBlend(center(decodeFrameRgb(out, 1.5, W, H))), 'frame at 1.5 should be a red/blue blend (purple)')
+  // Pure blue region [2,3)
+  assert.ok(isBlueish(center(decodeFrameRgb(out, 2.7, W, H))), 'frame at 2.7 should be blue')
+})
+
+test('export with two clips and no dissolve keeps the full hard-cut length (no regression)', { timeout: 180000 }, async () => {
+  const src = join(dir, 'rb-nocut-src.mp4')
+  makeRedBlueSource(src)
+  const clips: Clip[] = [
+    { id: 'red', sourceStart: 0, start: 0, end: 2 },
+    { id: 'blue', sourceStart: 2, start: 2, end: 4 }
+  ]
+  const meta: ProjectMeta = { ...makeMeta(), videoPath: src, duration: 4 }
+  const out = join(dir, 'out-nodissolve.mp4')
+  // transitionDuration omitted → defaults to 0 → concat path, full 4s.
+  await exportVideo(meta, makeOptions(out), clips)
+  const d = ffmpegDuration(out)
+  assert.ok(Math.abs(d - 4) < 0.2, `hard-cut 2-clip output should be 4s, got ${d}s`)
+  // No blend: the frame just after the hard cut should be fully blue, not purple.
+  const W = 320, H = 240
+  assert.ok(isBlueish(pixelAt(decodeFrameRgb(out, 2.05, W, H), W, W / 2, H / 2)), 'hard-cut frame after seam should be pure blue')
+})
+
+test('export cross-dissolve retimes chapter markers onto the compressed axis', { timeout: 180000 }, async () => {
+  const src = join(dir, 'rb-ch-src.mp4')
+  makeRedBlueSource(src)
+  const clips: Clip[] = [
+    { id: 'red', sourceStart: 0, start: 0, end: 2 },
+    { id: 'blue', sourceStart: 2, start: 2, end: 4 }
+  ]
+  // Chapter sits at base time 3.0 (inside the blue clip, after the seam). The
+  // dissolve compresses the timeline by 1s, so it must land at 2.0 in the
+  // output — glued to the same content, not drifting forward.
+  const meta: ProjectMeta = {
+    ...makeMeta(),
+    videoPath: src,
+    duration: 4,
+    chapters: [{ id: 'blue-start', start: 3.0, title: 'Blue section' }]
+  }
+  const out = join(dir, 'out-dissolve-chapters.mp4')
+  await exportVideo(meta, { ...makeOptions(out), transitionDuration: 1 }, clips)
+  const chapters = ffmpegChapters(out)
+  assert.equal(chapters.length, 1, 'one chapter should survive the dissolve')
+  assert.ok(
+    Math.abs(chapters[0].start - 2.0) < 0.1,
+    `chapter at base 3.0 should compress to transitioned 2.0, got ${chapters[0].start}`
+  )
+})

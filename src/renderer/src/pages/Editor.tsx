@@ -33,6 +33,7 @@ import type {
 export default function Editor(): JSX.Element {
   const project = useStore((s) => s.project)
   const setView = useStore((s) => s.setView)
+  const setProject = useStore((s) => s.setProject)
   const flushSave = useStore((s) => s.flushSave)
 
   const [currentTime, setCurrentTime] = useState(0)
@@ -68,6 +69,7 @@ export default function Editor(): JSX.Element {
   const [fadeOut, setFadeOut] = useState(project?.fadeOut ?? 0)
   const [speed, setSpeed] = useState(project?.speed ?? 1)
   const [hardwareEncode, setHardwareEncode] = useState(project?.hardwareEncode ?? true)
+  const [videoError, setVideoError] = useState(false)
 
   const [beauty, setBeauty] = useState<BeautyConfig>(project?.beauty ?? defaultBeauty())
   const [camera, setCamera] = useState<CameraConfig>(project?.camera ?? defaultCamera())
@@ -95,6 +97,25 @@ export default function Editor(): JSX.Element {
     const off = window.api.onExportProgress((p) => setProgress(p))
     return off
   }, [])
+
+  useEffect(() => {
+    setVideoError(false)
+  }, [project?.videoPath])
+
+  const onRelocateVideo = async (): Promise<void> => {
+    if (!project) return
+    const path = await window.api.openVideoDialog()
+    if (!path) return
+    try {
+      const updated = await window.api.relocateMedia(project.id, 'videoPath', path, true)
+      if (updated) {
+        setProject(updated)
+        toast.success('已重新定位视频并复制到项目内，项目现在可独立使用')
+      }
+    } catch (err) {
+      toast.error(String(err))
+    }
+  }
 
   useEffect(() => {
     if (project) {
@@ -666,6 +687,7 @@ export default function Editor(): JSX.Element {
             playing={playing}
             onTimeUpdate={onTimeUpdate}
             onDuration={(d) => setDuration(d || project.duration)}
+            onVideoError={() => setVideoError(true)}
             width={project.width}
             height={project.height}
             mouse={project.mouse}
@@ -712,6 +734,24 @@ export default function Editor(): JSX.Element {
             onAnnotationBegin={onAnnotationBegin}
             onAnnotationCommit={onAnnotationCommit}
           />
+          {videoError && (
+            <div
+              style={{
+                position: 'absolute', inset: 0, display: 'flex', flexDirection: 'column',
+                alignItems: 'center', justifyContent: 'center', gap: 12,
+                background: 'rgba(0,0,0,0.78)', color: '#fff', zIndex: 5, textAlign: 'center', padding: 24
+              }}
+            >
+              <div style={{ fontSize: 15, fontWeight: 600, color: '#ffb454' }}>⚠ 视频文件无法加载</div>
+              <div style={{ fontSize: 12, color: 'var(--muted)', maxWidth: 360 }}>
+                原视频可能已被移动或删除。重新定位后会将视频复制到项目内，项目即可独立使用。
+              </div>
+              <div style={{ display: 'flex', gap: 8 }}>
+                <button className="btn primary" onClick={onRelocateVideo}>重新定位视频</button>
+                <button className="btn" onClick={() => setView('home')}>返回首页</button>
+              </div>
+            </div>
+          )}
         </div>
         <aside className="side-panel">
           <div className="panel-section">

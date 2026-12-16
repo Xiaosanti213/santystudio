@@ -1,6 +1,6 @@
-import type { KeyPressEvent } from '../shared/types'
+import type { KeyPressEvent, KeyPrivacyMode } from '../shared/types'
 import { startGlobalKeys, stopGlobalKeys, type GlobalKeyEvent } from './global-hook'
-import { buildKeyEvent, type KeyDedupState } from '../shared/key-display'
+import { buildKeyEvent, isPlainTextInput, type KeyDedupState } from '../shared/key-display'
 import {
   createPauseState,
   isPaused,
@@ -17,23 +17,31 @@ interface Tracker {
   dedup: KeyDedupState | null
   globalCb?: (e: GlobalKeyEvent) => void
   pause: PauseState
+  privacyMode: KeyPrivacyMode
 }
 
 const trackers = new Map<string, Tracker>()
 
-export function startKeyTracking(sessionId: string, startedAt: number): void {
+export function startKeyTracking(
+  sessionId: string,
+  startedAt: number,
+  privacyMode: KeyPrivacyMode
+): void {
   const tracker: Tracker = {
     sessionId,
     keys: [],
     startedAt,
     dedup: null,
-    pause: createPauseState()
+    pause: createPauseState(),
+    privacyMode
   }
   const globalCb = (e: GlobalKeyEvent): void => {
     if (isPaused(tracker.pause)) return
+    const keydown = { keycode: e.keycode, ctrl: e.ctrl, alt: e.alt, shift: e.shift, meta: e.meta, t: e.t }
+    if (tracker.privacyMode === 'shortcuts' && isPlainTextInput(keydown)) return
     const t = recordingElapsed(tracker.startedAt, tracker.pause, e.t)
     const { event, state } = buildKeyEvent(
-      { keycode: e.keycode, ctrl: e.ctrl, alt: e.alt, shift: e.shift, meta: e.meta, t },
+      { ...keydown, t },
       tracker.dedup
     )
     tracker.dedup = state
