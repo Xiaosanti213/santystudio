@@ -7,7 +7,7 @@ import { stopAllMouseTracking } from './mouse-tracker'
 import { registerMediaScheme, setupMediaProtocol } from './protocol'
 import { configFromSettings, registerRecordHotkeys, unregisterRecordHotkeys } from './hotkeys'
 import { loadSettings } from './settings'
-import { hasActiveSession } from './recorder'
+import { finalizeActiveSessionsForQuit, hasActiveSession, recoverOrphanedSessions } from './recorder'
 import type { HotkeyAction } from '../shared/hotkeys'
 
 registerMediaScheme()
@@ -72,6 +72,10 @@ app.whenReady().then(() => {
   setupMediaProtocol()
   registerIpcHandlers()
   createWindow()
+  // Recover recordings interrupted by a previous crash/kill. Runs after the
+  // window is created so a long transcode never blocks first paint; recovered
+  // projects appear in the list once finalization completes.
+  recoverOrphanedSessions().catch(() => {})
   // Register global recording hotkeys after the window exists so the dispatch
   // callback can reach the renderer. Failures (e.g. permission denied on macOS)
   // are surfaced to the user through settings:hotkeyStatus.
@@ -87,7 +91,24 @@ app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') app.quit()
 })
 
-app.on('will-quit', () => {
+let isQuitting = false
+app.on('will-quit', (e) => {
+  if (!isQuitting && hasActiveSession()) {
+    // A recording is live: defer shutdown just long enough to flush and
+    // finalize the file so it is not truncated. The wait is bounded so a stuck
+    // transcode cannot hang the quit; anything not finalized here is recovered
+    // on the next launch via the session.json marker.
+    e.preventDefault()
+    isQuitting = true
+    const done = finalizeActiveSessionsForQuit()
+    const timeout = new Promise<void>((resolve) => setTimeout(resolve, 8000))
+    Promise.race([done, timeout]).finally(() => {
+      unregisterRecordHotkeys()
+      stopAllMouseTracking()
+      app.quit()
+    })
+    return
+  }
   unregisterRecordHotkeys()
   stopAllMouseTracking()
 })
