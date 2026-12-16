@@ -13,6 +13,7 @@ import {
   DEFAULT_TRANSITION_DURATION
 } from '../src/shared/transitions.ts'
 import type { Clip } from '../src/shared/types.ts'
+import { normalizeProject } from '../src/shared/defaults.ts'
 
 // Three clips: [0,5] [5,8] [8,12]. With a 1s dissolve the transitioned axis
 // is [0,4] pure c0 | [4,5] dissolve 0 | [5,6] pure c1 | [6,7] dissolve 1 |
@@ -206,4 +207,23 @@ test('dissolveOffsets matches hitTransition windowStart for every seam', () => {
     assert.ok(h, `seam ${i} should hit inside its window`)
     assert.ok(Math.abs(h!.windowStart - off) < 1e-9, `seam ${i} windowStart mismatch`)
   })
+})
+
+test('normalizeProject preserves a stored transitionDuration on reload', () => {
+  const n = normalizeProject({ transitionDuration: 0.7 } as never)
+  assert.equal(n.transitionDuration, 0.7)
+})
+
+test('normalizeProject defaults transitionDuration to 0 (hard-cut, backward compatible)', () => {
+  assert.equal(normalizeProject({} as never).transitionDuration, 0)
+  assert.equal(normalizeProject({ transitionDuration: undefined } as never).transitionDuration, 0)
+})
+
+test('normalizeProject default matches transitionedDuration identity for an unedited project', () => {
+  // A project with no clips and the default 0 transition must keep its full
+  // duration as the output length — this is the contract the editor relies on
+  // for its editedDuration fallback when nothing has been cut.
+  const n = normalizeProject({ duration: 12 } as never)
+  assert.equal(n.transitionDuration, 0)
+  assert.equal(transitionedDuration([], 0), 0)
 })

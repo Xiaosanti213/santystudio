@@ -52,3 +52,33 @@ export function recordingElapsed(startedAt: number, state: PauseState, now: numb
   const effectiveNow = state.pausedAt !== null ? state.pausedAt : now
   return effectiveNow - startedAt - state.pausedOffset
 }
+
+// Wall-clock gap (ms) between the main-process tracker anchor (`startedAt`, set
+// the moment startSession returns) and the renderer encoder origin
+// (`videoStartTs`, sampled in the renderer immediately after rec.start()). The
+// trackers stamp every event against the earlier `startedAt`, while the encoded
+// picture's PTS=0 lands at the later `videoStartTs`, so every cursor/click/key
+// event sits this far ahead of the frame it belongs to. Both timestamps are
+// sampled on the same Unix-epoch clock (Date.now() in each process), so the
+// difference is directly comparable and free of cross-process clock skew.
+export function computeStartupOffset(startedAt: number, videoStartTs: number): number {
+  return videoStartTs - startedAt
+}
+
+// Shift a timeline of `{ t }` events back by the startup offset so `t` is
+// re-anchored to the video's PTS=0 origin (the instant of rec.start()) rather
+// than the earlier tracker anchor. `t` is in milliseconds, matching the units
+// `recordingElapsed` produces. Events captured before the first encoded frame
+// (and the initial t=0 sample) clamp to 0 — nothing can render before the
+// video starts — which also guarantees no negative timestamps reach the
+// exporter/preview.
+//
+// The pause offset is intentionally NOT touched here: it was already folded
+// into each `t` by `recordingElapsed` before this shift. Because both the
+// startup offset and the paused offset are expressed on the same wall-clock
+// scale against the same `startedAt` anchor, the anchor cancels exactly and a
+// pause/resume cycle introduces zero drift after the correction.
+export function applyTimelineOffset<T extends { t: number }>(events: T[], offset: number): T[] {
+  if (!offset) return events
+  return events.map((e) => ({ ...e, t: Math.max(0, e.t - offset) }))
+}

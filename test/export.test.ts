@@ -58,7 +58,13 @@ function ffmpegChapters(path: string): { start: number; title: string }[] {
     const ch = line.match(/Chapter #\d+:\d+: start (\d+\.?\d*), end/)
     if (ch) { cur = { start: parseFloat(ch[1]), title: '' }; continue }
     const t = line.match(/^\s*title\s*:\s*(.*)$/)
-    if (t && cur) { cur.title = t[1].trim(); out.push(cur); cur = null }
+    if (t && cur) {
+      const title = t[1].trim()
+      // Skip blank-title anchors inserted by buildChapterMetadata to keep the
+      // MP4 chapter origin at 0; only real, titled markers are asserted here.
+      if (title) { cur.title = title; out.push(cur) }
+      cur = null
+    }
   }
   return out
 }

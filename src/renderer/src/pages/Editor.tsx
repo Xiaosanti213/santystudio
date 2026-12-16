@@ -13,6 +13,7 @@ import {
   normalizeProject
 } from '../../../shared/defaults'
 import { buildZoomKeyframes, sampleZoomAt } from '../../../shared/zoom'
+import { transitionedDuration } from '../../../shared/transitions'
 import type {
   Annotation,
   AnnotationType,
@@ -67,6 +68,7 @@ export default function Editor(): JSX.Element {
   const [voiceVolume, setVoiceVolume] = useState(project?.voiceVolume ?? 1)
   const [fadeIn, setFadeIn] = useState(project?.fadeIn ?? 0)
   const [fadeOut, setFadeOut] = useState(project?.fadeOut ?? 0)
+  const [transitionDuration, setTransitionDuration] = useState(project?.transitionDuration ?? 0)
   const [speed, setSpeed] = useState(project?.speed ?? 1)
   const [hardwareEncode, setHardwareEncode] = useState(project?.hardwareEncode ?? true)
   const [videoError, setVideoError] = useState(false)
@@ -139,6 +141,7 @@ export default function Editor(): JSX.Element {
       setVoiceVolume(n.voiceVolume ?? 1)
       setFadeIn(n.fadeIn ?? 0)
       setFadeOut(n.fadeOut ?? 0)
+      setTransitionDuration(n.transitionDuration ?? 0)
       setSpeed(n.speed ?? 1)
       setHardwareEncode(n.hardwareEncode)
       setOutFps(n.fps ?? 30)
@@ -186,10 +189,15 @@ export default function Editor(): JSX.Element {
   const keepClipsRef = useRef(keepClips)
   keepClipsRef.current = keepClips
 
-  const editedDuration = useMemo(
-    () => (keepClips.length ? keepClips.reduce((s, c) => s + (c.end - c.start), 0) : duration),
-    [keepClips, duration]
-  )
+  // Real output length on the transitioned axis: each dissolve overlaps
+  // `transitionDuration` seconds, shrinking the total by (n-1)*D. This is what
+  // the export uses for fades, music trim and the final duration (ffmpeg.ts),
+  // so the preview fade envelope and the displayed output time must share it —
+  // otherwise fadeOut drifts and the shown length is longer than the file.
+  const editedDuration = useMemo(() => {
+    if (keepClips.length === 0) return duration
+    return transitionedDuration(keepClips, transitionDuration)
+  }, [keepClips, transitionDuration, duration])
 
   const displayZoomKeys: ZoomKeyframe[] = useMemo(() => {
     if (hasManualKeys) return [...zoomKeys].sort((a, b) => a.t - b.t)
@@ -553,6 +561,7 @@ export default function Editor(): JSX.Element {
       voiceVolume,
       fadeIn,
       fadeOut,
+      transitionDuration,
       speed,
       hardwareEncode,
       masks,
@@ -592,6 +601,7 @@ export default function Editor(): JSX.Element {
       voiceVolume,
       fadeIn,
       fadeOut,
+      transitionDuration,
       speed,
       hardwareEncode,
       masks,
@@ -717,6 +727,7 @@ export default function Editor(): JSX.Element {
             voiceVolume={voiceVolume}
             fadeIn={fadeIn}
             fadeOut={fadeOut}
+            transitionDuration={transitionDuration}
             zoomKeyframes={hasManualKeys ? displayZoomKeys : undefined}
             editingMasks={editingMasks}
             selectedMask={selectedMask}
@@ -1330,6 +1341,19 @@ export default function Editor(): JSX.Element {
             </div>
             <div style={{ fontSize: 11, color: 'var(--muted)' }}>
               同时作用于画面（黑场过渡）与音频；预览与导出一致
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 8 }}>
+              <label style={{ fontSize: 12, color: '#ccc', width: 56 }}>片段转场</label>
+              <input
+                type="number"
+                min={0}
+                max={2}
+                step={0.1}
+                value={transitionDuration}
+                onChange={(e) => setTransitionDuration(Math.max(0, parseFloat(e.target.value) || 0))}
+                style={{ width: 60, background: 'var(--bg-3)', color: 'var(--text)', border: '1px solid var(--border)', borderRadius: 4, padding: 2 }}
+              />
+              <span style={{ fontSize: 11, color: 'var(--muted)' }}>秒交叉淡化，0 为硬切</span>
             </div>
           </div>
 

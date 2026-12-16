@@ -1,4 +1,5 @@
 import { randomUUID } from 'crypto'
+import { spawn } from 'child_process'
 import {
   createWriteStream,
   existsSync,
@@ -9,7 +10,9 @@ import {
   writeFileSync
 } from 'fs'
 import { join } from 'path'
+import ffmpegStatic from 'ffmpeg-static'
 import { projectsDir, recordingsDir } from './paths'
+import { applyTimelineOffset, computeStartupOffset } from '../shared/recording-time'
 import {
   pauseMouseTracking,
   resolveBounds,
@@ -23,6 +26,10 @@ import { saveProject } from './store'
 import { normalizeProject } from '../shared/defaults'
 import type { KeyPressEvent, MousePoint, ProjectMeta, RecordOptions } from '../shared/types'
 
+// Which renderer encoder reported its start. The screen encoder is the output
+// timeline anchor; the camera encoder is aligned relative to it.
+export type EncoderSource = 'screen' | 'camera'
+
 interface ActiveSession {
   id: string
   dir: string
@@ -33,18 +40,36 @@ interface ActiveSession {
   startedAt: number
   options: RecordOptions
   paused: boolean
+  // Wall-clock instant the screen MediaRecorder produced its PTS=0 frame, or
+  // null until the renderer reports it (right after rec.start()). Used to
+  // derive both the mouse/key startup offset and the camera's relative offset.
+  videoStartTs: number | null
+  // ms to subtract from every mouse/key `t` at finalize so the tracked timeline
+  // is re-anchored to the screen video's PTS=0. 0 until the first report.
+  videoOffset: number
+  // ms to rebasing the camera clip's PTS forward so its origin matches the
+  // screen clip's first frame. 0 until both encoders have reported.
+  cameraOffset: number
 }
 
 // Written to disk the moment a session starts so that a crash, kill or quit
 // before stopSession() can still recover the recording: it tells us the
-// original options (customCursor, sourceBounds, camera flag, ...) and the
-// wall-clock start used to anchor the mouse/key timelines.
+// original options (customCursor, sourceBounds, camera flag, ...), the
+// wall-clock start used to anchor the mouse/key timelines, and the startup
+// offsets reported by the renderer so a recovered recording is still aligned.
 interface PersistedSession {
   options: RecordOptions
   startedAt: number
+  videoOffset?: number
+  cameraOffset?: number
 }
 
 const active = new Map<string, ActiveSession>()
+
+function ffmpegBin(): string {
+  const p = (ffmpegStatic as unknown as string) || ''
+  return p && existsSync(p) ? p : 'ffmpeg'
+}
 
 export function hasActiveSession(): boolean {
   return active.size > 0
@@ -68,17 +93,52 @@ export function startSession(options: RecordOptions): { sessionId: string } {
     cameraStream,
     startedAt: Date.now(),
     options,
-    paused: false
+    paused: false,
+    videoStartTs: null,
+    videoOffset: 0,
+    cameraOffset: 0
   }
-  writeFileSync(
-    join(dir, 'session.json'),
-    JSON.stringify({ options, startedAt: session.startedAt } satisfies PersistedSession),
-    'utf8'
-  )
+  writeSessionMarker(session)
   active.set(id, session)
-  if (options.mouseTracking) startMouseTracking(id, options.sourceBounds)
+  // Anchor the mouse tracker on the same wall-clock instant as key tracking and
+  // the startup-offset computation, so one `videoOffset` corrects both.
+  if (options.mouseTracking) startMouseTracking(id, options.sourceBounds, session.startedAt)
   if (options.keyTracking) startKeyTracking(id, session.startedAt, options.keyPrivacyMode ?? 'shortcuts')
   return { sessionId: id }
+}
+
+function writeSessionMarker(session: ActiveSession): void {
+  writeFileSync(
+    join(session.dir, 'session.json'),
+    JSON.stringify({
+      options: session.options,
+      startedAt: session.startedAt,
+      videoOffset: session.videoOffset,
+      cameraOffset: session.cameraOffset
+    } satisfies PersistedSession),
+    'utf8'
+  )
+}
+
+/**
+ * Called by the renderer the instant each MediaRecorder begins emitting frames
+ * (right after rec.start()), on the same Unix-epoch clock the main process used
+ * for `startedAt`. Records the startup offsets so finalize can re-anchor the
+ * mouse/key timeline to the picture and align the camera PiP. Persists the
+ * marker immediately so a crash before stop still recovers an aligned file.
+ */
+export function reportEncoderStart(sessionId: string, source: EncoderSource, ts: number): void {
+  const s = active.get(sessionId)
+  if (!s || !Number.isFinite(ts)) return
+  if (source === 'screen') {
+    s.videoStartTs = ts
+    s.videoOffset = computeStartupOffset(s.startedAt, ts)
+  } else if (s.videoStartTs !== null) {
+    // Camera origin relative to the screen origin; both sampled in the renderer
+    // back-to-back, so this is the gap between the two encoders' PTS=0.
+    s.cameraOffset = Math.max(0, ts - s.videoStartTs)
+  }
+  writeSessionMarker(s)
 }
 
 export function appendChunk(sessionId: string, chunk: ArrayBuffer): void {

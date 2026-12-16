@@ -6,8 +6,10 @@ import {
   mkdirSync,
   readFileSync,
   readdirSync,
+  renameSync,
   rmSync,
   statSync,
+  unlinkSync,
   writeFileSync
 } from 'fs'
 import { extname, isAbsolute, join, relative, resolve } from 'path'
@@ -33,7 +35,7 @@ function getPath(meta: ProjectMeta, field: PathField): string | undefined {
 }
 
 function setPath(meta: ProjectMeta, field: PathField, value: string): void {
-  ;(meta as Record<PathField, string | undefined>)[field] = value
+  (meta as Record<PathField, string | undefined>)[field] = value
 }
 
 /** Resolve a stored path to absolute, resolving relative paths against `base`. */
@@ -56,10 +58,34 @@ function resolveProjectPaths(meta: ProjectMeta, dir: string): ProjectMeta {
   return next
 }
 
+/**
+ * Write a JSON file atomically: serialize to a temp sibling first, then rename
+ * it into place. rename is atomic on the same filesystem, so a crash, power
+ * loss or full disk in the middle of a large write can never leave a
+ * half-written project.json — the previous valid file stays intact and
+ * loadProject never reads a corrupt document. This matters for long recordings
+ * whose project.json carries tens of thousands of mouse/key samples, where a
+ * plain writeFileSync can be interrupted mid-stream.
+ */
+function writeJsonAtomic(file: string, data: unknown): void {
+  const tmp = `${file}.tmp-${process.pid}-${Date.now()}`
+  try {
+    writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf8')
+    renameSync(tmp, file)
+  } catch (e) {
+    try {
+      if (existsSync(tmp)) unlinkSync(tmp)
+    } catch {
+      // best-effort cleanup; a stray .tmp is harmless next to a valid file
+    }
+    throw e
+  }
+}
+
 export function saveProject(meta: ProjectMeta): void {
   const dir = projectPath(meta.id)
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true })
-  writeFileSync(join(dir, 'project.json'), JSON.stringify(meta, null, 2), 'utf8')
+  writeJsonAtomic(join(dir, 'project.json'), meta)
 }
 
 export function loadProject(id: string): ProjectMeta | null {
@@ -228,7 +254,7 @@ export function packageProject(id: string, destDir: string): PackageResult {
   }
   for (const { field } of MEDIA_FIELDS) makeRelative(field)
   for (const field of DATA_FIELDS) makeRelative(field)
-  writeFileSync(join(destDir, 'project.json'), JSON.stringify(packaged, null, 2), 'utf8')
+  writeJsonAtomic(join(destDir, 'project.json'), packaged)
 
   return { destDir, fileCount: countFiles(destDir) }
 }

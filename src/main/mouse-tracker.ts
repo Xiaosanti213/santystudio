@@ -42,14 +42,18 @@ export function resolveBounds(raw?: SourceBounds): SourceBounds {
   return { x: b.x, y: b.y, w: b.width, h: b.height }
 }
 
-export function startMouseTracking(sessionId: string, bounds?: SourceBounds): void {
+export function startMouseTracking(sessionId: string, bounds?: SourceBounds, startedAt?: number): void {
   const resolved = resolveBounds(bounds)
   const cursor = screen.getCursorScreenPoint()
   const first = normalizePoint(resolved, cursor.x, cursor.y)
   const tracker: Tracker = {
     sessionId,
     points: [{ t: 0, x: first.x, y: first.y }],
-    startedAt: Date.now(),
+    // Anchor on the session's wall-clock start (same instant key-tracking and
+    // the startup-offset computation use) so a single `offset` correction
+    // applies uniformly to the whole tracked timeline. Falls back to now() if
+    // a caller starts tracking outside a session.
+    startedAt: startedAt ?? Date.now(),
     interval: null,
     bounds: resolved,
     lastX: cursor.x,

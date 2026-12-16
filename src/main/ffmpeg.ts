@@ -1,6 +1,6 @@
 import { spawn } from 'child_process'
 import ffmpegStatic from 'ffmpeg-static'
-import { existsSync, renameSync, unlinkSync, writeFileSync } from 'fs'
+import { closeSync, existsSync, openSync, renameSync, unlinkSync, writeFileSync, writeSync } from 'fs'
 import { join, dirname } from 'path'
 import type {
   Annotation,
@@ -52,6 +52,30 @@ export function isExportAborted(e: unknown): boolean {
   return e instanceof Error && e.name === 'ExportAbortedError'
 }
 
+// A long / high-resolution export streams megabytes of progress lines on
+// stderr. Retaining all of it in the error buffer would grow the Node RSS
+// without bound, and only the trailing context is ever surfaced (we
+// slice(-1600) when constructing the failure message), so cap it here.
+const ERR_TAIL_MAX = 64 * 1024
+// Throttle the *user-facing* progress callback to ~15 Hz. ffmpeg reports
+// progress once per frame; a 10-minute 4K60 export emits hundreds of thousands
+// of frames, and forwarding every one of them to the renderer (IPC +
+// progress-bar churn) becomes a meaningful CPU/RSS cost of its own. This is a
+// leading-edge throttle: the very first call fires immediately, so callers that
+// react to the first non-zero progress (e.g. the cancel-on-progress guard)
+// still abort at once; only subsequent calls within the window are coalesced.
+const PROGRESS_MIN_INTERVAL_MS = 66
+function throttleProgress(fn: (p: number) => void): (p: number) => void {
+  let last = 0
+  return (p: number): void => {
+    const now = performance.now()
+    if (now - last >= PROGRESS_MIN_INTERVAL_MS) {
+      last = now
+      fn(p)
+    }
+  }
+}
+
 function run(args: string[], onProgress?: (line: string) => void, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
@@ -70,6 +94,10 @@ function run(args: string[], onProgress?: (line: string) => void, signal?: Abort
     proc.stderr.on('data', (d) => {
       const line = d.toString()
       err += line
+      if (err.length > ERR_TAIL_MAX) err = err.slice(-ERR_TAIL_MAX)
+      // Forward every chunk verbatim. Throttling happens at the user-facing
+      // progress callback (see throttleProgress), not here — the raw stream is
+      // also what the cancel-on-progress guard and the error message rely on.
       if (onProgress) onProgress(line)
     })
     proc.stdout.on('data', () => {})
@@ -353,6 +381,14 @@ export function buildChapterMetadata(chapters: Chapter[], duration: number): str
   const lines = [';FFMETADATA1']
   const sorted = [...chapters].sort((a, b) => a.start - b.start)
   const durMs = Math.max(1, Math.round(duration * 1000))
+  // The mov/mp4 muxer rebases the chapter list so the first entry starts at 0,
+  // silently shifting every real marker. Anchor the origin with a blank leading
+  // span [0, firstStart) when the first chapter isn't already at 0 so absolute
+  // positions survive the round-trip intact.
+  if (sorted.length > 0 && sorted[0].start > 1e-3) {
+    const endMs = Math.min(durMs, Math.max(1, Math.round(sorted[0].start * 1000)))
+    lines.push('[CHAPTER]', 'TIMEBASE=1/1000', 'START=0', `END=${endMs}`, 'title=')
+  }
   sorted.forEach((c, i) => {
     const startMs = Math.max(0, Math.min(durMs - 1, Math.round(c.start * 1000)))
     const endMs =
@@ -439,75 +475,91 @@ export function buildCursorAss(
   const ringScale = Math.max(8, Math.round(0.012 * minDim))
   const dotScale = Math.max(3, Math.round(0.004 * minDim))
 
-  const lines: string[] = []
-  lines.push('[Script Info]')
-  lines.push('ScriptType: v4.00+')
-  lines.push(`PlayResX: ${W}`)
-  lines.push(`PlayResY: ${H}`)
-  lines.push('WrapStyle: 0')
-  lines.push('ScaledBorderAndShadow: yes')
-  lines.push('')
-  lines.push('[V4+ Styles]')
-  lines.push('Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding')
-  lines.push('Style: Default,Arial,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,5,0,0,0,1')
-  lines.push('')
-  lines.push('[Events]')
-  lines.push('Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text')
-  for (const c of clicks) {
-    const t = c.t / 1000
-    const x = Math.round(c.x * W)
-    const y = Math.round(c.y * H)
-    lines.push(
-      `Dialogue: 0,${assTime(t)},${assTime(t + 0.55)},Default,,0,0,0,,{\\an7\\pos(${x},${y})\\p1\\bord0\\shad0\\1a&H00&\\c${clickColor(c.click)}\\t(0,550,\\1a&HFF&\\fscx280\\fscy280)}${CIRCLE_PATH}`
-    )
-  }
-  // Custom cursor: one ring + one dot per output frame, positioned by the same
-  // sampleCursorAt the preview uses → pixel-identical cursor in preview/export.
-  for (let f = 0; f < frames; f++) {
-    const t = f / fps
-    const s = sampleCursorAt(mouse, t, 0.06, 2)
-    if (!s) continue
-    const x = Math.round(s.x * W)
-    const y = Math.round(s.y * H)
-    const start = assTime(t)
-    const end = assTime(Math.min(duration, t + 1 / fps))
-    // Motion trail: a comet of fading circles (tail→head) from the same
-    // cursorTrailAt pure function the preview calls. Sized by minDim so the
-    // pixel size and alpha match the canvas preview exactly. Returns null for
-    // a still cursor, so no trail lines are emitted while idle.
-    if (cursorTrail) {
-      const trail = cursorTrailAt(mouse, t)
-      if (trail) {
-        for (const tp of trail) {
-          const tx = Math.round(tp.x * W)
-          const ty = Math.round(tp.y * H)
-          const tr = Math.max(1, Math.round(tp.r * minDim))
-          lines.push(
-            `Dialogue: 0,${start},${end},Default,,0,0,0,,{\\an7\\pos(${tx},${ty})\\p1\\bord0\\shad0\\1a${assAlpha(tp.alpha)}\\c&HFFFFFF&\\fscx${tr}\\fscy${tr}}${CIRCLE_PATH}`
+  // Stream the ASS to disk line-by-line instead of materializing the entire
+  // event list in memory. A 10-minute 4K60 cursor+spotlight+trail export emits
+  // hundreds of thousands of Dialogue lines; building them all into one array,
+  // joining into a single string and writeFileSync-ing it spikes the Node RSS
+  // to several times the final file size. Writing incrementally caps the heap
+  // at a few MB regardless of duration or resolution. Output is byte-identical
+  // to the previous `lines.join('\n')` (first line has no leading newline,
+  // every subsequent line is prefixed with '\n').
+  const path = join(workDir, `cursor-${Date.now()}.ass`)
+  const fd = openSync(path, 'w')
+  let first = true
+  try {
+    const emit = (s: string): void => {
+      writeSync(fd, first ? s : '\n' + s)
+      first = false
+    }
+    emit('[Script Info]')
+    emit('ScriptType: v4.00+')
+    emit(`PlayResX: ${W}`)
+    emit(`PlayResY: ${H}`)
+    emit('WrapStyle: 0')
+    emit('ScaledBorderAndShadow: yes')
+    emit('')
+    emit('[V4+ Styles]')
+    emit('Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding')
+    emit('Style: Default,Arial,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,5,0,0,0,1')
+    emit('')
+    emit('[Events]')
+    emit('Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text')
+    for (const c of clicks) {
+      const t = c.t / 1000
+      const x = Math.round(c.x * W)
+      const y = Math.round(c.y * H)
+      emit(
+        `Dialogue: 0,${assTime(t)},${assTime(t + 0.55)},Default,,0,0,0,,{\\an7\\pos(${x},${y})\\p1\\bord0\\shad0\\1a&H00&\\c${clickColor(c.click)}\\t(0,550,\\1a&HFF&\\fscx280\\fscy280)}${CIRCLE_PATH}`
+      )
+    }
+    // Custom cursor: one ring + one dot per output frame, positioned by the same
+    // sampleCursorAt the preview uses → pixel-identical cursor in preview/export.
+    for (let f = 0; f < frames; f++) {
+      const t = f / fps
+      const s = sampleCursorAt(mouse, t, 0.06, 2)
+      if (!s) continue
+      const x = Math.round(s.x * W)
+      const y = Math.round(s.y * H)
+      const start = assTime(t)
+      const end = assTime(Math.min(duration, t + 1 / fps))
+      // Motion trail: a comet of fading circles (tail→head) from the same
+      // cursorTrailAt pure function the preview calls. Sized by minDim so the
+      // pixel size and alpha match the canvas preview exactly. Returns null for
+      // a still cursor, so no trail lines are emitted while idle.
+      if (cursorTrail) {
+        const trail = cursorTrailAt(mouse, t)
+        if (trail) {
+          for (const tp of trail) {
+            const tx = Math.round(tp.x * W)
+            const ty = Math.round(tp.y * H)
+            const tr = Math.max(1, Math.round(tp.r * minDim))
+            emit(
+              `Dialogue: 0,${start},${end},Default,,0,0,0,,{\\an7\\pos(${tx},${ty})\\p1\\bord0\\shad0\\1a${assAlpha(tp.alpha)}\\c&HFFFFFF&\\fscx${tr}\\fscy${tr}}${CIRCLE_PATH}`
+            )
+          }
+        }
+      }
+      // Spotlight glow: concentric white circles (outer→inner) from the same
+      // spotlightRings pure function the preview calls, scaled by minDim so the
+      // pixel size and alpha match the canvas preview exactly.
+      if (cursorSpotlight) {
+        for (const ring of spotlightRings(t)) {
+          const fr = Math.max(1, Math.round(ring.r * minDim))
+          emit(
+            `Dialogue: 0,${start},${end},Default,,0,0,0,,{\\an7\\pos(${x},${y})\\p1\\bord0\\shad0\\1a${assAlpha(ring.alpha)}\\c&HFFFFFF&\\fscx${fr}\\fscy${fr}}${CIRCLE_PATH}`
           )
         }
       }
+      emit(
+        `Dialogue: 0,${start},${end},Default,,0,0,0,,{\\an7\\pos(${x},${y})\\p1\\bord2\\shad0\\1a&HFF&\\3a&H70&\\3c&HFFFFFF&\\fscx${ringScale}\\fscy${ringScale}}${CIRCLE_PATH}`
+      )
+      emit(
+        `Dialogue: 0,${start},${end},Default,,0,0,0,,{\\an7\\pos(${x},${y})\\p1\\bord0\\shad0\\1a&H00&\\c&HFFFFFF&\\fscx${dotScale}\\fscy${dotScale}}${CIRCLE_PATH}`
+      )
     }
-    // Spotlight glow: concentric white circles (outer→inner) from the same
-    // spotlightRings pure function the preview calls, scaled by minDim so the
-    // pixel size and alpha match the canvas preview exactly.
-    if (cursorSpotlight) {
-      for (const ring of spotlightRings(t)) {
-        const fr = Math.max(1, Math.round(ring.r * minDim))
-        lines.push(
-          `Dialogue: 0,${start},${end},Default,,0,0,0,,{\\an7\\pos(${x},${y})\\p1\\bord0\\shad0\\1a${assAlpha(ring.alpha)}\\c&HFFFFFF&\\fscx${fr}\\fscy${fr}}${CIRCLE_PATH}`
-        )
-      }
-    }
-    lines.push(
-      `Dialogue: 0,${start},${end},Default,,0,0,0,,{\\an7\\pos(${x},${y})\\p1\\bord2\\shad0\\1a&HFF&\\3a&H70&\\3c&HFFFFFF&\\fscx${ringScale}\\fscy${ringScale}}${CIRCLE_PATH}`
-    )
-    lines.push(
-      `Dialogue: 0,${start},${end},Default,,0,0,0,,{\\an7\\pos(${x},${y})\\p1\\bord0\\shad0\\1a&H00&\\c&HFFFFFF&\\fscx${dotScale}\\fscy${dotScale}}${CIRCLE_PATH}`
-    )
+  } finally {
+    closeSync(fd)
   }
-  const path = join(workDir, `cursor-${Date.now()}.ass`)
-  writeFileSync(path, lines.join('\n'), 'utf8')
   return path
 }
 
@@ -605,6 +657,9 @@ export async function exportVideo(
   const W = options.width
   const H = options.height
   const fps = options.fps || meta.fps || 30
+  // Throttle user-facing progress to ~15 Hz; the raw stderr stream is still
+  // parsed on every frame (cheap regex) so cancellation stays responsive.
+  const reportProgress = onProgress ? throttleProgress(onProgress) : undefined
 
   // `clips === undefined` means "no edits were ever made" → fall back to the
   // full source. An explicit empty array means the user cut everything away;
@@ -980,7 +1035,7 @@ export async function exportVideo(
           const m = line.match(/time=\s*(\d+):(\d+):(\d+\.\d+)/)
           if (m) {
             const cur = +m[1] * 3600 + +m[2] * 60 + parseFloat(m[3])
-            if (outDuration > 0) onProgress?.(Math.min(0.98, cur / outDuration))
+            if (outDuration > 0) reportProgress?.(Math.min(0.98, cur / outDuration))
           }
         },
         signal
@@ -1032,6 +1087,7 @@ export async function exportGif(
   signal?: AbortSignal
 ): Promise<void> {
   const tmpMp4 = join(dirname(options.outPath), `gif-src-${Date.now()}-${Math.random().toString(36).slice(2, 7)}.mp4`)
+  const reportProgress = onProgress ? throttleProgress(onProgress) : undefined
   try {
     await exportVideo(
       meta,
@@ -1051,7 +1107,7 @@ export async function exportGif(
         if (m) {
           const cur = +m[1] * 3600 + +m[2] * 60 + parseFloat(m[3])
           const total = (clips ?? [{ end: meta.duration, start: 0 }]).reduce((s, c) => s + (c.end - c.start), 0)
-          if (total > 0) onProgress?.(0.75 + Math.min(0.24, (cur / total) * 0.24))
+          if (total > 0) reportProgress?.(0.75 + Math.min(0.24, (cur / total) * 0.24))
         }
       },
       signal

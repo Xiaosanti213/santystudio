@@ -97,6 +97,7 @@ export function normalizeProject(raw: Partial<ProjectMeta>): ProjectMeta {
     voiceVolume: raw.voiceVolume ?? 1,
     fadeIn: raw.fadeIn ?? 0,
     fadeOut: raw.fadeOut ?? 0,
+    transitionDuration: raw.transitionDuration ?? 0,
     hardwareEncode: raw.hardwareEncode ?? true,
     removedSubs: raw.removedSubs || [],
     zoomKeyframes: raw.zoomKeyframes,
