@@ -5,10 +5,25 @@ import { registerIpcHandlers } from './ipc'
 import { ensureDataDirs } from './paths'
 import { stopAllMouseTracking } from './mouse-tracker'
 import { registerMediaScheme, setupMediaProtocol } from './protocol'
+import { configFromSettings, registerRecordHotkeys, unregisterRecordHotkeys } from './hotkeys'
+import { loadSettings } from './settings'
+import type { HotkeyAction } from '../shared/hotkeys'
 
 registerMediaScheme()
 
 let mainWindow: BrowserWindow | null = null
+
+// Forward a global-hotkey press to the renderer. The window is shown + focused
+// first so the recording page (which holds the recording state) is guaranteed
+// to be mounted and can react; during an active recording the Recorder stays
+// mounted even while the user works in another app, so stop/pause hotkeys work
+// without switching back to the SantyStudio window.
+export function sendHotkeyAction(action: HotkeyAction): void {
+  if (!mainWindow) return
+  mainWindow.show()
+  mainWindow.focus()
+  mainWindow.webContents.send('record:hotkey', action)
+}
 
 function createWindow(): void {
   mainWindow = new BrowserWindow({
@@ -53,6 +68,10 @@ app.whenReady().then(() => {
   setupMediaProtocol()
   registerIpcHandlers()
   createWindow()
+  // Register global recording hotkeys after the window exists so the dispatch
+  // callback can reach the renderer. Failures (e.g. permission denied on macOS)
+  // are surfaced to the user through settings:hotkeyStatus.
+  registerRecordHotkeys(configFromSettings(loadSettings()), sendHotkeyAction)
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow()
@@ -65,6 +84,7 @@ app.on('window-all-closed', () => {
 })
 
 app.on('will-quit', () => {
+  unregisterRecordHotkeys()
   stopAllMouseTracking()
 })
 

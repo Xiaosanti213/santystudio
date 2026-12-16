@@ -1,32 +1,145 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useStore } from '../store/useStore'
+import { useHistory } from '../store/history'
+import { toast } from '../store/toast'
 import Preview from '../components/Preview'
 import Timeline from '../components/Timeline'
-import { computeKeepClips, fmtTime } from '../lib/clips'
+import { computeKeepClips, fmtTime, findSilentGaps, keepClipAtSource, nextKeepStartAfter, clipSourceEnd } from '../lib/clips'
+import {
+  defaultBackground,
+  defaultBeauty,
+  defaultCamera,
+  defaultSubtitleStyle,
+  normalizeProject
+} from '../../../shared/defaults'
+import { buildZoomKeyframes, sampleZoomAt } from '../../../shared/zoom'
+import type {
+  Annotation,
+  AnnotationType,
+  AspectRatio,
+  BeautyConfig,
+  BackgroundConfig,
+  CameraConfig,
+  ExportOptions,
+  MaskRegion,
+  MaskType,
+  ManualCut,
+  PipPosition,
+  PipShape,
+  SubtitleStyle,
+  ZoomKeyframe
+} from '../../../shared/types'
 
 export default function Editor(): JSX.Element {
   const project = useStore((s) => s.project)
-  const updateProject = useStore((s) => s.updateProject)
   const setView = useStore((s) => s.setView)
+  const flushSave = useStore((s) => s.flushSave)
 
   const [currentTime, setCurrentTime] = useState(0)
   const [playing, setPlaying] = useState(false)
   const [duration, setDuration] = useState(project?.duration ?? 0)
-  const [removedSubs, setRemovedSubs] = useState<string[]>([])
   const [transcribing, setTranscribing] = useState(false)
+  const [generatingChapters, setGeneratingChapters] = useState(false)
+  const [chapterHint, setChapterHint] = useState('')
   const [exporting, setExporting] = useState(false)
   const [progress, setProgress] = useState(0)
-  const [whisper, setWhisper] = useState<{ bin: boolean; model: boolean } | null>(null)
+  const [whisper, setWhisper] = useState<{ bin: boolean; model: boolean; ready: boolean } | null>(null)
+
   const [autoZoom, setAutoZoom] = useState(project?.autoZoom ?? true)
   const [cursorEffects, setCursorEffects] = useState(project?.cursorEffects ?? true)
+  const [customCursor, setCustomCursor] = useState(project?.customCursor ?? false)
+  const [cursorSpotlight, setCursorSpotlight] = useState(project?.cursorSpotlight ?? true)
+  const [cursorTrail, setCursorTrail] = useState(project?.cursorTrail ?? true)
+  const [showKeypresses, setShowKeypresses] = useState(project?.showKeypresses ?? true)
   const [burnSubs, setBurnSubs] = useState(true)
+  const [silenceMinGap, setSilenceMinGap] = useState(1.0)
+  const [silencePadding, setSilencePadding] = useState(0.2)
   const [outWidth, setOutWidth] = useState(project?.width ?? 1920)
+  const [outFps, setOutFps] = useState(project?.fps ?? 30)
+  const [gifWidth, setGifWidth] = useState(720)
+  const [motionBlur, setMotionBlur] = useState(project?.motionBlur ?? false)
+  const [audioNormalize, setAudioNormalize] = useState(project?.audioNormalize ?? false)
+  const [audioDenoise, setAudioDenoise] = useState(project?.audioDenoise ?? false)
+  const [musicPath, setMusicPath] = useState(project?.musicPath)
+  const [musicVolume, setMusicVolume] = useState(project?.musicVolume ?? 0.5)
+  const [musicDucking, setMusicDucking] = useState(project?.musicDucking ?? false)
+  const [voiceVolume, setVoiceVolume] = useState(project?.voiceVolume ?? 1)
+  const [fadeIn, setFadeIn] = useState(project?.fadeIn ?? 0)
+  const [fadeOut, setFadeOut] = useState(project?.fadeOut ?? 0)
+  const [speed, setSpeed] = useState(project?.speed ?? 1)
+  const [hardwareEncode, setHardwareEncode] = useState(project?.hardwareEncode ?? true)
+
+  const [beauty, setBeauty] = useState<BeautyConfig>(project?.beauty ?? defaultBeauty())
+  const [camera, setCamera] = useState<CameraConfig>(project?.camera ?? defaultCamera())
+  const [background, setBackground] = useState<BackgroundConfig>(
+    project?.background ?? defaultBackground()
+  )
+  const [subtitleStyle, setSubtitleStyle] = useState<SubtitleStyle>(
+    project?.subtitleStyle ?? defaultSubtitleStyle()
+  )
+
+  const [editingMasks, setEditingMasks] = useState(false)
+  const [selectedMask, setSelectedMask] = useState<number | null>(null)
+
+  const [editingAnnotations, setEditingAnnotations] = useState(false)
+  const [selectedAnnotation, setSelectedAnnotation] = useState<number | null>(null)
+  const [annotationDraftType, setAnnotationDraftType] = useState<AnnotationType>('box')
+
+  const canUndo = useHistory((s) => s.canUndo())
+  const canRedo = useHistory((s) => s.canRedo())
+
   const skippingRef = useRef(false)
 
   useEffect(() => {
     window.api.whisperStatus().then(setWhisper).catch(() => {})
     const off = window.api.onExportProgress((p) => setProgress(p))
     return off
+  }, [])
+
+  useEffect(() => {
+    if (project) {
+      const n = normalizeProject(project)
+      setBeauty(n.beauty)
+      setCamera(n.camera)
+      setBackground(n.background)
+      setSubtitleStyle(n.subtitleStyle)
+      setAutoZoom(n.autoZoom)
+      setCursorEffects(n.cursorEffects)
+      setCustomCursor(n.customCursor ?? false)
+      setCursorSpotlight(n.cursorSpotlight ?? true)
+      setCursorTrail(n.cursorTrail ?? true)
+      setShowKeypresses(n.showKeypresses)
+      setMotionBlur(n.motionBlur)
+      setAudioNormalize(n.audioNormalize ?? false)
+      setAudioDenoise(n.audioDenoise ?? false)
+      setMusicPath(n.musicPath)
+      setMusicVolume(n.musicVolume ?? 0.5)
+      setMusicDucking(n.musicDucking ?? false)
+      setVoiceVolume(n.voiceVolume ?? 1)
+      setFadeIn(n.fadeIn ?? 0)
+      setFadeOut(n.fadeOut ?? 0)
+      setSpeed(n.speed ?? 1)
+      setHardwareEncode(n.hardwareEncode)
+      setOutFps(n.fps ?? 30)
+      useHistory.getState().reset()
+    }
+  }, [project?.id])
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent): void => {
+      const target = e.target as HTMLElement | null
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) return
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+        e.preventDefault()
+        if (e.shiftKey) useHistory.getState().redo()
+        else useHistory.getState().undo()
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') {
+        e.preventDefault()
+        useHistory.getState().redo()
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
   }, [])
 
   if (!project) {
@@ -37,85 +150,575 @@ export default function Editor(): JSX.Element {
     )
   }
 
-  const removedSet = new Set(removedSubs)
+  const removedSubs = project.removedSubs
+  const masks = project.masks
+  const annotations = project.annotations ?? []
+  const manualCuts = project.manualCuts ?? []
+  const zoomKeys = project.zoomKeyframes ?? []
+  const hasManualKeys = zoomKeys.length > 0
+
+  const removedSet = useMemo(() => new Set(removedSubs), [removedSubs])
   const keepClips = useMemo(
-    () => computeKeepClips(duration, project.subtitles, removedSubs),
-    [duration, project.subtitles, removedSubs]
+    () => computeKeepClips(duration, project.subtitles, removedSubs, manualCuts),
+    [duration, project.subtitles, removedSubs, manualCuts]
+  )
+  const keepClipsRef = useRef(keepClips)
+  keepClipsRef.current = keepClips
+
+  const editedDuration = useMemo(
+    () => (keepClips.length ? keepClips.reduce((s, c) => s + (c.end - c.start), 0) : duration),
+    [keepClips, duration]
   )
 
-  const toggleSub = (id: string): void => {
-    setRemovedSubs((prev) =>
-      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
-    )
-  }
+  const displayZoomKeys: ZoomKeyframe[] = useMemo(() => {
+    if (hasManualKeys) return [...zoomKeys].sort((a, b) => a.t - b.t)
+    return buildZoomKeyframes(project.mouse, Math.max(duration, 1))
+  }, [hasManualKeys, zoomKeys, project.mouse, duration])
 
-  const onTimeUpdate = (t: number): void => {
+  // ---- history-backed stable mutation callbacks ----
+  const beginDrag = useCallback((): void => {
+    useHistory.getState().begin()
+  }, [])
+  const endDrag = useCallback((): void => {
+    flushSave()
+  }, [flushSave])
+
+  const toggleSub = useCallback((id: string): void => {
+    const p = useStore.getState().project
+    if (!p) return
+    const next = p.removedSubs.includes(id) ? p.removedSubs.filter((x) => x !== id) : [...p.removedSubs, id]
+    useHistory.getState().commit({ removedSubs: next })
+  }, [])
+
+  const onTimeUpdate = useCallback((t: number): void => {
     if (skippingRef.current) return
-    for (const s of project.subtitles) {
-      if (removedSet.has(s.id) && t >= s.start && t < s.end) {
-        skippingRef.current = true
-        setCurrentTime(s.end)
-        setTimeout(() => (skippingRef.current = false), 80)
-        return
-      }
+    const clips = keepClipsRef.current
+    if (clips.length > 0 && !keepClipAtSource(t, clips)) {
+      skippingRef.current = true
+      const nxt = nextKeepStartAfter(t, clips)
+      setCurrentTime(nxt != null ? nxt : clipSourceEnd(clips[clips.length - 1]))
+      setTimeout(() => (skippingRef.current = false), 80)
+      return
     }
     setCurrentTime(t)
-  }
+  }, [])
 
   const genSubs = async (lang: string): Promise<void> => {
     setTranscribing(true)
     try {
       const subs = await window.api.transcribe(project.id, lang)
-      updateProject({ subtitles: subs })
-      setRemovedSubs([])
+      useStore.getState().updateProject({ subtitles: subs, removedSubs: [] })
+      useHistory.getState().reset()
+      toast.success('字幕生成完成')
+    } catch (e) {
+      const msg = String(e)
+      if (msg.includes('Whisper') || msg.includes('whisper') || msg.includes('not ready') || msg.includes('未就绪')) {
+        toast.error('本地 Whisper 未就绪，请在 设置 中配置可执行文件与模型')
+      } else {
+        toast.error('字幕生成失败：' + msg)
+      }
     } finally {
       setTranscribing(false)
     }
   }
 
-  const doExport = async (): Promise<void> => {
-    const outPath = await window.api.saveVideoDialog()
-    if (!outPath) return
-    updateProject({ clips: keepClips, autoZoom, cursorEffects })
+  const genChapters = async (): Promise<void> => {
+    setGeneratingChapters(true)
+    try {
+      const chapters = await window.api.generateChapters(project.id, chapterHint || undefined)
+      useStore.getState().updateProject({ chapters })
+      toast.success('章节生成完成')
+    } catch (e) {
+      toast.error('章节生成失败：' + String(e))
+    } finally {
+      setGeneratingChapters(false)
+    }
+  }
+
+  const pickMusic = async (): Promise<void> => {
+    const path = await window.api.openAudioDialog()
+    if (!path) return
+    try {
+      const updated = await window.api.importMusic(project.id, path)
+      useStore.getState().updateProject({ musicPath: updated.musicPath })
+      setMusicPath(updated.musicPath)
+      setMusicVolume(updated.musicVolume ?? 0.5)
+      toast.success('背景音乐已添加')
+    } catch (e) {
+      toast.error('添加音乐失败：' + String(e))
+    }
+  }
+
+  const removeMusic = async (): Promise<void> => {
+    try {
+      await window.api.removeMusic(project.id)
+      useStore.getState().updateProject({ musicPath: undefined })
+      setMusicPath(undefined)
+      toast.success('已移除背景音乐')
+    } catch (e) {
+      toast.error('移除音乐失败：' + String(e))
+    }
+  }
+
+  const onMusicVolume = (v: number): void => {
+    setMusicVolume(v)
+    useStore.getState().updateProject({ musicVolume: v })
+    flushSave()
+  }
+
+  const toggleMusicDucking = (v: boolean): void => {
+    setMusicDucking(v)
+    useStore.getState().updateProject({ musicDucking: v })
+    flushSave()
+  }
+
+  const onVoiceVolume = (v: number): void => {
+    const clamped = Math.max(0, Math.min(2, v))
+    setVoiceVolume(clamped)
+    useStore.getState().updateProject({ voiceVolume: clamped })
+    flushSave()
+  }
+
+  const onFade = (which: 'fadeIn' | 'fadeOut', v: number): void => {
+    const clamped = Math.max(0, Math.min(30, v))
+    if (which === 'fadeIn') setFadeIn(clamped)
+    else setFadeOut(clamped)
+    useStore.getState().updateProject({ [which]: clamped })
+    flushSave()
+  }
+
+  const addMask = useCallback((): void => {
+    const p = useStore.getState().project
+    if (!p) return
+    const dur = duration || p.duration
+    const m: MaskRegion = {
+      id: crypto.randomUUID(),
+      x: 0.41, y: 0.1, w: 0.18, h: 0.08,
+      start: Math.max(0, currentTime),
+      end: Math.min(dur, currentTime + 5),
+      type: 'blur'
+    }
+    useHistory.getState().commit({ masks: [...p.masks, m] })
+  }, [duration, currentTime])
+
+  const updateMask = useCallback((id: string, patch: Partial<MaskRegion>): void => {
+    const p = useStore.getState().project
+    if (!p) return
+    useHistory.getState().commit({ masks: p.masks.map((m) => (m.id === id ? { ...m, ...patch } : m)) })
+  }, [])
+
+  const removeMask = useCallback((id: string): void => {
+    const p = useStore.getState().project
+    if (!p) return
+    useHistory.getState().commit({ masks: p.masks.filter((m) => m.id !== id) })
+    setSelectedMask(null)
+  }, [])
+
+  // preview mask editing (live)
+  const onSelectMask = useCallback((i: number | null): void => {
+    setSelectedMask(i)
+  }, [])
+  const onMaskBegin = useCallback((): void => {
+    useHistory.getState().begin()
+  }, [])
+  const onMaskUpdate = useCallback((i: number, patch: Partial<MaskRegion>): void => {
+    const p = useStore.getState().project
+    if (!p) return
+    useHistory.getState().live({ masks: p.masks.map((m, idx) => (idx === i ? { ...m, ...patch } : m)) })
+  }, [])
+  const onMaskCreate = useCallback((region: Omit<MaskRegion, 'id'>): void => {
+    const p = useStore.getState().project
+    if (!p) return
+    const dur = duration || p.duration
+    const r: MaskRegion = {
+      ...region,
+      id: crypto.randomUUID(),
+      end: Math.min(dur, region.end)
+    }
+    useHistory.getState().commit({ masks: [...p.masks, r] })
+    setSelectedMask(p.masks.length)
+    toast.info('蒙版已创建，可在右侧调整时间与类型')
+  }, [duration])
+  const onMaskCommit = useCallback((): void => {
+    flushSave()
+  }, [flushSave])
+
+  const addAnnotation = useCallback((type: AnnotationType): void => {
+    const p = useStore.getState().project
+    if (!p) return
+    const dur = duration || p.duration
+    const list = p.annotations || []
+    const a: Annotation = {
+      id: crypto.randomUUID(),
+      type,
+      x: 0.3, y: 0.35,
+      w: type === 'text' ? 0.4 : 0.25,
+      h: type === 'text' ? 0.12 : 0.2,
+      start: Math.max(0, currentTime),
+      end: Math.min(dur, currentTime + 5),
+      color: type === 'text' ? '#ffffff' : '#ff3b30',
+      lineWidth: 6,
+      filled: false,
+      text: type === 'text' ? '说明文字' : '',
+      fontSize: 48
+    }
+    useHistory.getState().commit({ annotations: [...list, a] })
+    setSelectedAnnotation(list.length)
+    setEditingAnnotations(true)
+  }, [duration, currentTime])
+
+  const updateAnnotation = useCallback((id: string, patch: Partial<Annotation>): void => {
+    const p = useStore.getState().project
+    if (!p) return
+    const list = p.annotations || []
+    useHistory.getState().commit({ annotations: list.map((a) => (a.id === id ? { ...a, ...patch } : a)) })
+  }, [])
+
+  const removeAnnotation = useCallback((id: string): void => {
+    const p = useStore.getState().project
+    if (!p) return
+    useHistory.getState().commit({ annotations: (p.annotations || []).filter((a) => a.id !== id) })
+    setSelectedAnnotation(null)
+  }, [])
+
+  // preview annotation editing (live), mirroring the mask handlers
+  const onSelectAnnotation = useCallback((i: number | null): void => {
+    setSelectedAnnotation(i)
+  }, [])
+  const onAnnotationBegin = useCallback((): void => {
+    useHistory.getState().begin()
+  }, [])
+  const onAnnotationUpdate = useCallback((i: number, patch: Partial<Annotation>): void => {
+    const p = useStore.getState().project
+    if (!p) return
+    const list = p.annotations || []
+    useHistory.getState().live({ annotations: list.map((a, idx) => (idx === i ? { ...a, ...patch } : a)) })
+  }, [])
+  const onAnnotationCreate = useCallback((region: Omit<Annotation, 'id'>): void => {
+    const p = useStore.getState().project
+    if (!p) return
+    const dur = duration || p.duration
+    const list = p.annotations || []
+    const a: Annotation = {
+      ...region,
+      id: crypto.randomUUID(),
+      end: Math.min(dur, region.end),
+      text: region.type === 'text' ? (region.text || '说明文字') : (region.text || '')
+    }
+    useHistory.getState().commit({ annotations: [...list, a] })
+    setSelectedAnnotation(list.length)
+  }, [duration])
+  const onAnnotationCommit = useCallback((): void => {
+    flushSave()
+  }, [flushSave])
+
+  // manual cuts
+  const onAddCut = useCallback((start: number, end: number): void => {
+    const p = useStore.getState().project
+    if (!p) return
+    const cut: ManualCut = { id: crypto.randomUUID(), start, end }
+    useHistory.getState().commit({ manualCuts: [...(p.manualCuts ?? []), cut] })
+  }, [])
+  const onRemoveCut = useCallback((id: string): void => {
+    const p = useStore.getState().project
+    if (!p) return
+    useHistory.getState().commit({ manualCuts: (p.manualCuts ?? []).filter((c) => c.id !== id) })
+  }, [])
+
+  const removeSilence = useCallback((): void => {
+    const p = useStore.getState().project
+    if (!p) return
+    if (p.subtitles.length === 0) {
+      toast.warn('请先生成字幕，才能基于语音检测静音片段')
+      return
+    }
+    const gaps = findSilentGaps(Math.max(p.duration, 0), p.subtitles, {
+      minGapSeconds: silenceMinGap,
+      padding: silencePadding
+    })
+    if (gaps.length === 0) {
+      toast.info('未检测到超过阈值的静音片段')
+      return
+    }
+    const existing = p.manualCuts ?? []
+    const overlaps = (g: { start: number; end: number }): boolean =>
+      existing.some((c) => g.start < c.end && c.start < g.end)
+    const fresh = gaps.filter((g) => !overlaps(g)).map((g) => ({ ...g, id: crypto.randomUUID() }))
+    if (fresh.length === 0) {
+      toast.info('检测到的静音片段都已在手动剪辑中')
+      return
+    }
+    useHistory.getState().commit({ manualCuts: [...existing, ...fresh].sort((a, b) => a.start - b.start) })
+    const cut = fresh.reduce((s, g) => s + (g.end - g.start), 0)
+    toast.success(`已标记 ${fresh.length} 段静音，共剪掉约 ${cut.toFixed(1)} 秒`)
+  }, [silenceMinGap, silencePadding])
+
+  // zoom keyframes
+  const bakeKeyframes = useCallback((): void => {
+    const p = useStore.getState().project
+    if (!p) return
+    useHistory.getState().commit({ zoomKeyframes: buildZoomKeyframes(p.mouse, Math.max(duration, 1)) })
+    toast.success('已生成可编辑缩放关键帧')
+  }, [duration])
+  const clearKeyframes = useCallback((): void => {
+    useHistory.getState().commit({ zoomKeyframes: [] })
+    toast.info('已恢复自动缩放')
+  }, [])
+  const onAddKeyframe = useCallback((t: number): void => {
+    const p = useStore.getState().project
+    if (!p) return
+    let keys = p.zoomKeyframes
+    if (!keys || keys.length === 0) {
+      keys = buildZoomKeyframes(p.mouse, Math.max(duration, 1))
+    }
+    const cur = sampleZoomAt(keys, t)
+    const next = [...keys, { t, zoom: cur.zoom, cx: cur.cx, cy: cur.cy }].sort((a, b) => a.t - b.t)
+    useHistory.getState().commit({ zoomKeyframes: next })
+  }, [duration])
+  const onRemoveKeyframe = useCallback((index: number): void => {
+    const p = useStore.getState().project
+    if (!p || !p.zoomKeyframes) return
+    const next = p.zoomKeyframes.filter((_, i) => i !== index)
+    useHistory.getState().commit({ zoomKeyframes: next })
+  }, [])
+  const onMoveKeyframe = useCallback((index: number, patch: Partial<ZoomKeyframe>): void => {
+    const p = useStore.getState().project
+    if (!p || !p.zoomKeyframes) return
+    const next = p.zoomKeyframes.map((k, i) => (i === index ? { ...k, ...patch } : k)).sort((a, b) => a.t - b.t)
+    useHistory.getState().live({ zoomKeyframes: next })
+  }, [])
+
+  const computeOutputSize = (): { width: number; height: number } => {
+    const canvasActive = background.enabled && background.aspect !== 'original'
+    let finalWidth = outWidth
+    let outHeight: number
+    if (canvasActive) {
+      const base = Math.max(outWidth, Math.round((outWidth * project.height) / project.width))
+      const map: Record<string, [number, number]> = {
+        '16:9': [16, 9],
+        '9:16': [9, 16],
+        '1:1': [1, 1],
+        '4:3': [4, 3]
+      }
+      const [rw, rh] = map[background.aspect] || [16, 9]
+      if (rw >= rh) {
+        finalWidth = base
+        outHeight = Math.round((base * rh) / rw)
+      } else {
+        finalWidth = Math.round((base * rw) / rh)
+        outHeight = base
+      }
+    } else {
+      outHeight = Math.round((outWidth * project.height) / project.width)
+    }
+    return { width: finalWidth, height: outHeight }
+  }
+
+  const persistForExport = (): void => {
+    useStore.getState().updateProject({
+      clips: keepClips,
+      autoZoom,
+      cursorEffects,
+      customCursor,
+      cursorSpotlight,
+      cursorTrail,
+      showKeypresses,
+      motionBlur,
+      audioNormalize,
+      audioDenoise,
+      musicPath,
+      musicVolume,
+      musicDucking,
+      voiceVolume,
+      fadeIn,
+      fadeOut,
+      speed,
+      hardwareEncode,
+      masks,
+      annotations,
+      beauty,
+      camera,
+      background,
+      subtitleStyle,
+      removedSubs,
+      zoomKeyframes: hasManualKeys ? zoomKeys : undefined,
+      manualCuts
+    })
+    flushSave()
+  }
+
+  const buildExportOptions = (outPath: string): ExportOptions => {
+    const { width, height } = computeOutputSize()
+    return {
+      projectId: project.id,
+      outPath,
+      width,
+      height,
+      fps: project.fps || 30,
+      autoZoom,
+      cursorEffects,
+      customCursor,
+      cursorSpotlight,
+      cursorTrail,
+      showKeypresses,
+      burnSubtitles: burnSubs,
+      motionBlur,
+      audioNormalize,
+      audioDenoise,
+      musicPath,
+      musicVolume,
+      musicDucking,
+      voiceVolume,
+      fadeIn,
+      fadeOut,
+      speed,
+      hardwareEncode,
+      masks,
+      annotations,
+      camera,
+      background,
+      beauty
+    }
+  }
+
+  const runExport = async (task: () => Promise<boolean>, doneMsg: string): Promise<void> => {
     setExporting(true)
     setProgress(0)
     try {
-      await window.api.exportVideo({
-        projectId: project.id,
-        outPath,
-        width: outWidth,
-        height: Math.round((outWidth * project.height) / project.width),
-        fps: project.fps || 30,
-        autoZoom,
-        cursorEffects,
-        burnSubtitles: burnSubs
-      })
-      alert('导出完成：' + outPath)
+      const ok = await task()
+      if (ok) toast.success(doneMsg)
+      else toast.info('导出已取消')
     } catch (e) {
-      alert('导出失败：' + String(e))
+      toast.error('导出失败：' + String(e))
     } finally {
       setExporting(false)
     }
   }
 
+  const cancelExport = async (): Promise<void> => {
+    await window.api.cancelExport()
+  }
+
+  const doExport = async (): Promise<void> => {
+    const outPath = await window.api.saveVideoDialog()
+    if (!outPath) return
+    persistForExport()
+    await runExport(async () => window.api.exportVideo(buildExportOptions(outPath)), '导出完成：' + outPath)
+  }
+
+  const doExportGif = async (): Promise<void> => {
+    const outPath = await window.api.saveGifDialog()
+    if (!outPath) return
+    persistForExport()
+    await runExport(
+      async () => window.api.exportGif(buildExportOptions(outPath), { fps: 15, width: gifWidth }),
+      'GIF 导出完成：' + outPath
+    )
+  }
+
+  const num = (label: string, value: number, onChange: (v: number) => void, min = 0): JSX.Element => (
+    <div className="toggle-row">
+      <span>{label}</span>
+      <input
+        type="number"
+        value={value}
+        min={min}
+        onChange={(e) => onChange(+e.target.value || 0)}
+        style={{ width: 80, background: 'var(--bg-3)', color: 'var(--text)', border: '1px solid var(--border)', borderRadius: 6, padding: '2px 6px' }}
+      />
+    </div>
+  )
+
+  const slider = (label: string, value: number, onChange: (v: number) => void): JSX.Element => (
+    <div style={{ marginBottom: 8 }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, color: 'var(--muted)' }}>
+        <span>{label}</span><span>{value}</span>
+      </div>
+      <input type="range" min={0} max={100} value={value} onChange={(e) => onChange(+e.target.value)} style={{ width: '100%' }} />
+    </div>
+  )
+
+  const selectStyle = {
+    background: 'var(--bg-3)',
+    color: 'var(--text)',
+    border: '1px solid var(--border)',
+    borderRadius: 6,
+    padding: '4px 8px'
+  } as const
+
   return (
     <div className="editor">
+      <div className="editor-toolbar">
+        <button className="btn ghost" onClick={() => useHistory.getState().undo()} disabled={!canUndo} title="撤销 (Ctrl+Z)">↶ 撤销</button>
+        <button className="btn ghost" onClick={() => useHistory.getState().redo()} disabled={!canRedo} title="重做 (Ctrl+Shift+Z)">↷ 重做</button>
+        <span className="sep" />
+        <button className={`btn ${editingMasks ? 'primary' : ''}`} onClick={() => { setEditingMasks((v) => !v); setSelectedMask(null) }}>
+          {editingMasks ? '✓ 框选蒙版中' : '🖱 在预览上框选蒙版'}
+        </button>
+        {editingMasks && <span style={{ fontSize: 12, color: 'var(--muted)' }}>在画面上拖动创建，拖动手柄缩放，点击选中</span>}
+      </div>
       <div className="editor-body">
-        <div className="preview-area">
+        <div className="preview-area" style={{ position: 'relative' }}>
           <Preview
             src={project.videoPath}
+            cameraSrc={project.cameraPath}
             currentTime={currentTime}
             playing={playing}
             onTimeUpdate={onTimeUpdate}
             onDuration={(d) => setDuration(d || project.duration)}
+            width={project.width}
+            height={project.height}
+            mouse={project.mouse}
+            keys={project.keys ?? []}
+            subtitles={project.subtitles}
+            removedIds={removedSubs}
+            clips={keepClips}
+            autoZoom={autoZoom}
+            cursorEffects={cursorEffects}
+            customCursor={customCursor}
+            cursorSpotlight={cursorSpotlight}
+            cursorTrail={cursorTrail}
+            speed={speed}
+            showKeypresses={showKeypresses}
+            burnSubtitles={burnSubs}
+            subtitleStyle={subtitleStyle}
+            masks={masks}
+            annotations={annotations}
+            camera={camera}
+            background={background}
+            beauty={beauty}
+            motionBlur={motionBlur}
+            musicSrc={musicPath}
+            musicVolume={musicVolume}
+            musicDucking={musicDucking}
+            editedDuration={editedDuration}
+            voiceVolume={voiceVolume}
+            fadeIn={fadeIn}
+            fadeOut={fadeOut}
+            zoomKeyframes={hasManualKeys ? displayZoomKeys : undefined}
+            editingMasks={editingMasks}
+            selectedMask={selectedMask}
+            onSelectMask={onSelectMask}
+            onMaskUpdate={onMaskUpdate}
+            onMaskCreate={onMaskCreate}
+            onMaskBegin={onMaskBegin}
+            onMaskCommit={onMaskCommit}
+            editingAnnotations={editingAnnotations}
+            annotationDraftType={annotationDraftType}
+            selectedAnnotation={selectedAnnotation}
+            onSelectAnnotation={onSelectAnnotation}
+            onAnnotationUpdate={onAnnotationUpdate}
+            onAnnotationCreate={onAnnotationCreate}
+            onAnnotationBegin={onAnnotationBegin}
+            onAnnotationCommit={onAnnotationCommit}
           />
         </div>
         <aside className="side-panel">
           <div className="panel-section">
             <h4>AI 字幕</h4>
             <div style={{ marginBottom: 10, display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-              <span className={`badge ${whisper?.model ? 'ok' : 'warn'}`}>
-                {whisper?.model ? '本地模型就绪' : '未检测到本地模型（将生成演示字幕）'}
+              <span className={`badge ${whisper?.ready ? 'ok' : 'warn'}`}>
+                {whisper?.ready ? '本地模型就绪' : 'Whisper 未就绪（请在设置中配置）'}
               </span>
             </div>
             <div style={{ display: 'flex', gap: 8 }}>
@@ -130,18 +733,407 @@ export default function Editor(): JSX.Element {
           </div>
 
           <div className="panel-section">
+            <h4>字幕样式</h4>
+            <div style={{ display: 'grid', gap: 8, fontSize: 12 }}>
+              <label style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                <span>字号 {subtitleStyle.fontSize}</span>
+                <input type="range" min={12} max={60} value={subtitleStyle.fontSize} onChange={(e) => setSubtitleStyle({ ...subtitleStyle, fontSize: +e.target.value })} style={{ flex: 1 }} />
+              </label>
+              <label style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                <span>描边 {subtitleStyle.outlineWidth}</span>
+                <input type="range" min={0} max={6} step={0.5} value={subtitleStyle.outlineWidth} onChange={(e) => setSubtitleStyle({ ...subtitleStyle, outlineWidth: +e.target.value })} style={{ flex: 1 }} />
+              </label>
+              <label style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                <span>边距 {subtitleStyle.marginV}</span>
+                <input type="range" min={0} max={160} value={subtitleStyle.marginV} onChange={(e) => setSubtitleStyle({ ...subtitleStyle, marginV: +e.target.value })} style={{ flex: 1 }} />
+              </label>
+              <label style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                <span>位置</span>
+                <select value={subtitleStyle.position} onChange={(e) => setSubtitleStyle({ ...subtitleStyle, position: e.target.value as SubtitleStyle['position'] })} style={{ background: 'var(--bg-3)', color: 'var(--text)', border: '1px solid var(--border)', borderRadius: 6, padding: '3px 6px' }}>
+                  <option value="top">顶部</option>
+                  <option value="center">居中</option>
+                  <option value="bottom">底部</option>
+                </select>
+              </label>
+              <label style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                <span>字体</span>
+                <select value={subtitleStyle.fontFamily} onChange={(e) => setSubtitleStyle({ ...subtitleStyle, fontFamily: e.target.value })} style={{ background: 'var(--bg-3)', color: 'var(--text)', border: '1px solid var(--border)', borderRadius: 6, padding: '3px 6px' }}>
+                  <option value="PingFang SC">苹方</option>
+                  <option value="Microsoft YaHei">微软雅黑</option>
+                  <option value="SimHei">黑体</option>
+                  <option value="Arial">Arial</option>
+                  <option value="Helvetica">Helvetica</option>
+                </select>
+              </label>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>文字色 <input type="color" value={subtitleStyle.color} onChange={(e) => setSubtitleStyle({ ...subtitleStyle, color: e.target.value })} /></span>
+                <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>描边色 <input type="color" value={subtitleStyle.outlineColor} onChange={(e) => setSubtitleStyle({ ...subtitleStyle, outlineColor: e.target.value })} /></span>
+              </div>
+              <label style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                <span>加粗</span>
+                <input type="checkbox" checked={subtitleStyle.bold} onChange={(e) => setSubtitleStyle({ ...subtitleStyle, bold: e.target.checked })} />
+              </label>
+            </div>
+          </div>
+
+          <div className="panel-section">
+            <h4>AI 智能剪辑</h4>
+            <p style={{ color: 'var(--muted)', fontSize: 11, marginBottom: 8 }}>
+              基于字幕时间轴自动检测长时间无语音的间隙，一键标记为剪辑片段（可撤销、可单独删除）。
+            </p>
+            {num('最短静音（秒）', silenceMinGap, setSilenceMinGap, 0.1)}
+            {num('两侧保留（秒）', silencePadding, setSilencePadding, 0)}
+            <button className="btn" style={{ width: '100%', marginTop: 6 }} onClick={removeSilence} disabled={project.subtitles.length === 0}>
+              去除静音片段
+            </button>
+          </div>
+
+          <div className="panel-section">
+            <h4>AI 章节</h4>
+            <input
+              type="text"
+              placeholder="（可选）章节主题提示，如：产品教程"
+              value={chapterHint}
+              onChange={(e) => setChapterHint(e.target.value)}
+              style={{ width: '100%', marginBottom: 8, background: 'var(--bg-3)', color: 'var(--text)', border: '1px solid var(--border)', borderRadius: 6, padding: '4px 8px' }}
+            />
+            <button className="btn" onClick={genChapters} disabled={generatingChapters || project.subtitles.length === 0}>
+              {generatingChapters ? '生成中…' : '生成章节'}
+            </button>
+            <div className="subtitle-list" style={{ maxHeight: 120, marginTop: 8 }}>
+              {(project.chapters || []).length === 0 && <div className="empty" style={{ padding: 10 }}>暂无章节</div>}
+              {(project.chapters || []).map((c) => (
+                <div key={c.id} className="subtitle-item">
+                  <span className="time">{fmtTime(c.start)}</span>
+                  <span style={{ flex: 1 }}>{c.title}</span>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <div className="panel-section">
             <h4>字幕（{project.subtitles.length} 段，已删 {removedSubs.length}）</h4>
-            <div className="subtitle-list" style={{ maxHeight: 260 }}>
+            <div className="subtitle-list" style={{ maxHeight: 220 }}>
               {project.subtitles.length === 0 && <div className="empty" style={{ padding: 16 }}>暂无字幕</div>}
-              {project.subtitles.map((s) => (
+              {project.subtitles.map((s) => {
+                const tokens =
+                  s.words && s.words.length > 0
+                    ? s.words
+                    : [{ id: s.id, text: s.text, start: s.start, end: s.end }]
+                return (
+                  <div
+                    key={s.id}
+                    className={`subtitle-item ${removedSet.has(s.id) ? 'removed' : ''}`}
+                    onClick={() => toggleSub(s.id)}
+                  >
+                    <span className="time">{fmtTime(s.start)}</span>
+                    <span style={{ flex: 1, lineHeight: 1.8 }}>
+                      {tokens.map((w) => {
+                        const gone = removedSet.has(w.id)
+                        return (
+                          <span
+                            key={w.id}
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              toggleSub(w.id)
+                            }}
+                            title={`${fmtTime(w.start)} – ${fmtTime(w.end)}`}
+                            style={{
+                              display: 'inline-block',
+                              margin: '0 1px',
+                              padding: '0 2px',
+                              borderRadius: 3,
+                              background: gone ? 'rgba(239,68,68,.25)' : 'rgba(255,255,255,.03)',
+                              color: gone ? '#fca5a5' : undefined,
+                              textDecoration: gone ? 'line-through' : undefined,
+                              cursor: 'pointer'
+                            }}
+                          >
+                            {w.text}
+                          </span>
+                        )
+                      })}
+                    </span>
+                    <button className="del" onClick={(e) => { e.stopPropagation(); toggleSub(s.id) }}>✕</button>
+                  </div>
+                )
+              })}
+            </div>
+          </div>
+
+          <div className="panel-section">
+            <h4>美颜</h4>
+            <div className="toggle-row">
+              <span>启用美颜</span>
+              <input type="checkbox" checked={beauty.enabled} onChange={(e) => setBeauty({ ...beauty, enabled: e.target.checked })} />
+            </div>
+            {beauty.enabled && (
+              <>
+                <div className="toggle-row" style={{ marginBottom: 8 }}>
+                  <span>作用范围</span>
+                  <select
+                    value={beauty.target}
+                    onChange={(e) => setBeauty({ ...beauty, target: e.target.value as BeautyConfig['target'] })}
+                    style={selectStyle}
+                  >
+                    <option value="camera">仅摄像头</option>
+                    <option value="all">全局画面</option>
+                  </select>
+                </div>
+                {slider('磨皮平滑', beauty.smooth, (v) => setBeauty({ ...beauty, smooth: v }))}
+                {slider('美白', beauty.whitening, (v) => setBeauty({ ...beauty, whitening: v }))}
+                {slider('提亮', beauty.brighten, (v) => setBeauty({ ...beauty, brighten: v }))}
+              </>
+            )}
+          </div>
+
+          <div className="panel-section">
+            <h4>画中画（摄像头）</h4>
+            {!project.cameraPath ? (
+              <p style={{ color: 'var(--muted)', fontSize: 11 }}>当前项目无摄像头轨道，可在录制页开启摄像头。</p>
+            ) : (
+              <>
+                <div className="toggle-row">
+                  <span>启用摄像头画中画</span>
+                  <input type="checkbox" checked={camera.enabled} onChange={(e) => setCamera({ ...camera, enabled: e.target.checked })} />
+                </div>
+                {camera.enabled && (
+                  <>
+                    <div className="toggle-row" style={{ marginBottom: 8 }}>
+                      <span>形状</span>
+                      <select
+                        value={camera.shape}
+                        onChange={(e) => setCamera({ ...camera, shape: e.target.value as PipShape })}
+                        style={selectStyle}
+                      >
+                        <option value="circle">圆形</option>
+                        <option value="round">圆角</option>
+                        <option value="square">方形</option>
+                      </select>
+                    </div>
+                    {slider('大小（占画面高度比例）', Math.round(camera.size * 100), (v) => setCamera({ ...camera, size: v / 100 }))}
+                    <div className="toggle-row" style={{ marginBottom: 8 }}>
+                      <span>位置</span>
+                      <select
+                        value={camera.position}
+                        onChange={(e) => setCamera({ ...camera, position: e.target.value as PipPosition })}
+                        style={selectStyle}
+                      >
+                        <option value="br">右下</option>
+                        <option value="bl">左下</option>
+                        <option value="tr">右上</option>
+                        <option value="tl">左上</option>
+                      </select>
+                    </div>
+                    {num('边距 (px)', camera.margin, (v) => setCamera({ ...camera, margin: v }))}
+                  </>
+                )}
+              </>
+            )}
+          </div>
+
+          <div className="panel-section">
+            <h4>背景模板</h4>
+            <div className="toggle-row" style={{ marginBottom: 8 }}>
+              <span>画布比例</span>
+              <select
+                value={background.aspect}
+                onChange={(e) => setBackground({ ...background, aspect: e.target.value as AspectRatio, enabled: e.target.value !== 'original' })}
+                style={selectStyle}
+              >
+                <option value="original">原始比例</option>
+                <option value="16:9">16:9 横屏</option>
+                <option value="9:16">9:16 竖屏</option>
+                <option value="1:1">1:1 方形</option>
+                <option value="4:3">4:3</option>
+              </select>
+            </div>
+            {background.enabled && background.aspect !== 'original' && (
+              <>
+                <div className="toggle-row">
+                  <span>模糊填充</span>
+                  <input
+                    type="checkbox"
+                    checked={background.blurFill}
+                    onChange={(e) => setBackground({ ...background, blurFill: e.target.checked })}
+                  />
+                </div>
+                {!background.blurFill && (
+                  <div style={{ display: 'flex', gap: 10, marginTop: 6 }}>
+                    <label style={{ fontSize: 12 }}>
+                      渐变上 <input type="color" value={background.color1} onChange={(e) => setBackground({ ...background, color1: e.target.value })} />
+                    </label>
+                    <label style={{ fontSize: 12 }}>
+                      渐变下 <input type="color" value={background.color2} onChange={(e) => setBackground({ ...background, color2: e.target.value })} />
+                    </label>
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+
+          <div className="panel-section">
+            <h4>屏幕标注</h4>
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+              <button className="btn" onClick={() => addAnnotation('box')}>＋ 高亮框</button>
+              <button className="btn" onClick={() => addAnnotation('arrow')}>＋ 箭头</button>
+              <button className="btn" onClick={() => addAnnotation('text')}>＋ 文字</button>
+              <button
+                className={`btn ${editingAnnotations ? 'primary' : ''}`}
+                onClick={() => { setEditingAnnotations((v) => !v); setSelectedAnnotation(null); if (editingAnnotations) setAnnotationDraftType('box') }}
+              >
+                {editingAnnotations ? '退出框选' : '画面上框选'}
+              </button>
+            </div>
+            {editingAnnotations && (
+              <div style={{ marginTop: 6, display: 'flex', gap: 6, alignItems: 'center', fontSize: 12 }}>
+                <span style={{ color: 'var(--muted)' }}>框选类型：</span>
+                {(['box', 'arrow', 'text'] as AnnotationType[]).map((t) => (
+                  <button
+                    key={t}
+                    className={`btn ${annotationDraftType === t ? 'primary' : 'ghost'}`}
+                    style={{ fontSize: 12, padding: '2px 8px' }}
+                    onClick={() => setAnnotationDraftType(t)}
+                  >
+                    {t === 'box' ? '高亮框' : t === 'arrow' ? '箭头' : '文字'}
+                  </button>
+                ))}
+              </div>
+            )}
+            <div className="subtitle-list" style={{ maxHeight: 240, marginTop: 8 }}>
+              {annotations.length === 0 && <div className="empty" style={{ padding: 10 }}>暂无标注</div>}
+              {annotations.map((a, i) => (
                 <div
-                  key={s.id}
-                  className={`subtitle-item ${removedSet.has(s.id) ? 'removed' : ''}`}
-                  onClick={() => toggleSub(s.id)}
+                  key={a.id}
+                  style={{
+                    padding: 8,
+                    borderBottom: '1px solid var(--border)',
+                    outline: selectedAnnotation === i ? '1px solid var(--accent)' : undefined
+                  }}
+                  onClick={() => { setSelectedAnnotation(i); if (!editingAnnotations) setEditingAnnotations(true) }}
                 >
-                  <span className="time">{fmtTime(s.start)}</span>
-                  <span style={{ flex: 1 }}>{s.text}</span>
-                  <button className="del" onClick={(e) => { e.stopPropagation(); toggleSub(s.id) }}>✕</button>
+                  <div style={{ display: 'flex', gap: 4, marginBottom: 4, alignItems: 'center' }}>
+                    <input type="number" value={a.start} step={0.1} onChange={(e) => updateAnnotation(a.id, { start: +e.target.value })} style={{ width: 56, background: 'var(--bg-3)', color: 'var(--text)', border: '1px solid var(--border)', borderRadius: 4, padding: 2 }} />
+                    <span style={{ color: 'var(--muted)' }}>→</span>
+                    <input type="number" value={a.end} step={0.1} onChange={(e) => updateAnnotation(a.id, { end: +e.target.value })} style={{ width: 56, background: 'var(--bg-3)', color: 'var(--text)', border: '1px solid var(--border)', borderRadius: 4, padding: 2 }} />
+                    <select value={a.type} onChange={(e) => updateAnnotation(a.id, { type: e.target.value as AnnotationType })} style={selectStyle}>
+                      <option value="box">框</option>
+                      <option value="arrow">箭头</option>
+                      <option value="text">文字</option>
+                    </select>
+                    <input type="color" value={a.color} onChange={(e) => updateAnnotation(a.id, { color: e.target.value })} style={{ width: 28, height: 22, padding: 0, border: '1px solid var(--border)', borderRadius: 4 }} title="颜色" />
+                    <button className="del" onClick={(e) => { e.stopPropagation(); removeAnnotation(a.id) }}>✕</button>
+                  </div>
+                  <div style={{ display: 'flex', gap: 4, fontSize: 11, color: 'var(--muted)', alignItems: 'center', flexWrap: 'wrap' }}>
+                    {(['x', 'y', 'w', 'h'] as const).map((k) => (
+                      <span key={k} style={{ display: 'flex', alignItems: 'center', gap: 2 }}>
+                        {k}
+                        <input
+                          type="number"
+                          min={0}
+                          max={1}
+                          step={0.01}
+                          value={Math.round(a[k] * 100) / 100}
+                          onChange={(e) => updateAnnotation(a.id, { [k]: Math.max(0, Math.min(1, +e.target.value)) } as Partial<Annotation>)}
+                          style={{ width: 44, background: 'var(--bg-3)', color: 'var(--text)', border: '1px solid var(--border)', borderRadius: 4, padding: 2 }}
+                        />
+                      </span>
+                    ))}
+                    <span style={{ display: 'flex', alignItems: 'center', gap: 2 }}>
+                      线宽
+                      <input
+                        type="number"
+                        min={1}
+                        max={40}
+                        step={1}
+                        value={a.lineWidth}
+                        onChange={(e) => updateAnnotation(a.id, { lineWidth: Math.max(1, +e.target.value) })}
+                        style={{ width: 44, background: 'var(--bg-3)', color: 'var(--text)', border: '1px solid var(--border)', borderRadius: 4, padding: 2 }}
+                      />
+                    </span>
+                    {a.type === 'box' && (
+                      <label style={{ display: 'flex', alignItems: 'center', gap: 2 }}>
+                        <input type="checkbox" checked={!!a.filled} onChange={(e) => updateAnnotation(a.id, { filled: e.target.checked })} />
+                        填充
+                      </label>
+                    )}
+                    {a.type === 'text' && (
+                      <>
+                        <input
+                          type="text"
+                          value={a.text ?? ''}
+                          placeholder="文字内容"
+                          onChange={(e) => updateAnnotation(a.id, { text: e.target.value })}
+                          style={{ flex: '1 1 120px', minWidth: 80, background: 'var(--bg-3)', color: 'var(--text)', border: '1px solid var(--border)', borderRadius: 4, padding: 2 }}
+                        />
+                        <span style={{ display: 'flex', alignItems: 'center', gap: 2 }}>
+                          字号
+                          <input
+                            type="number"
+                            min={8}
+                            max={200}
+                            step={1}
+                            value={a.fontSize ?? 48}
+                            onChange={(e) => updateAnnotation(a.id, { fontSize: Math.max(8, +e.target.value) })}
+                            style={{ width: 48, background: 'var(--bg-3)', color: 'var(--text)', border: '1px solid var(--border)', borderRadius: 4, padding: 2 }}
+                          />
+                        </span>
+                      </>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <div className="panel-section">
+            <h4>隐私蒙版</h4>
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+              <button className="btn" onClick={addMask}>+ 在当前时间添加蒙版</button>
+              <button className={`btn ${editingMasks ? 'primary' : ''}`} onClick={() => { setEditingMasks((v) => !v); setSelectedMask(null) }}>
+                {editingMasks ? '退出框选' : '画面上框选'}
+              </button>
+            </div>
+            <div className="subtitle-list" style={{ maxHeight: 200, marginTop: 8 }}>
+              {masks.length === 0 && <div className="empty" style={{ padding: 10 }}>暂无蒙版</div>}
+              {masks.map((m, i) => (
+                <div
+                  key={m.id}
+                  style={{
+                    padding: 8,
+                    borderBottom: '1px solid var(--border)',
+                    outline: selectedMask === i ? '1px solid var(--accent)' : undefined
+                  }}
+                  onClick={() => { setSelectedMask(i); if (!editingMasks) setEditingMasks(true) }}
+                >
+                  <div style={{ display: 'flex', gap: 4, marginBottom: 4 }}>
+                    <input type="number" value={m.start} step={0.1} onChange={(e) => updateMask(m.id, { start: +e.target.value })} style={{ width: 56, background: 'var(--bg-3)', color: 'var(--text)', border: '1px solid var(--border)', borderRadius: 4, padding: 2 }} />
+                    <span style={{ color: 'var(--muted)' }}>→</span>
+                    <input type="number" value={m.end} step={0.1} onChange={(e) => updateMask(m.id, { end: +e.target.value })} style={{ width: 56, background: 'var(--bg-3)', color: 'var(--text)', border: '1px solid var(--border)', borderRadius: 4, padding: 2 }} />
+                    <select value={m.type} onChange={(e) => updateMask(m.id, { type: e.target.value as MaskType })} style={selectStyle}>
+                      <option value="blur">模糊</option>
+                      <option value="pixelate">像素</option>
+                      <option value="black">黑块</option>
+                    </select>
+                    <button className="del" onClick={(e) => { e.stopPropagation(); removeMask(m.id) }}>✕</button>
+                  </div>
+                  <div style={{ display: 'flex', gap: 4, fontSize: 11, color: 'var(--muted)', alignItems: 'center' }}>
+                    {(['x', 'y', 'w', 'h'] as const).map((k) => (
+                      <span key={k} style={{ display: 'flex', alignItems: 'center', gap: 2 }}>
+                        {k}
+                        <input
+                          type="number"
+                          min={0}
+                          max={1}
+                          step={0.01}
+                          value={Math.round(m[k] * 100) / 100}
+                          onChange={(e) => updateMask(m.id, { [k]: Math.max(0, Math.min(1, +e.target.value)) } as Partial<MaskRegion>)}
+                          style={{ width: 48, background: 'var(--bg-3)', color: 'var(--text)', border: '1px solid var(--border)', borderRadius: 4, padding: 2 }}
+                        />
+                      </span>
+                    ))}
+                    <span style={{ marginLeft: 4 }}>(0–1 比例)</span>
+                  </div>
                 </div>
               ))}
             </div>
@@ -153,9 +1145,68 @@ export default function Editor(): JSX.Element {
               <span>自动缩放聚焦（跟随鼠标）</span>
               <input type="checkbox" checked={autoZoom} onChange={(e) => setAutoZoom(e.target.checked)} disabled={project.mouse.length === 0} />
             </div>
+            {autoZoom && (
+              <div style={{ marginBottom: 8 }}>
+                <button className="btn ghost" style={{ fontSize: 12, marginRight: 6 }} onClick={bakeKeyframes} disabled={project.mouse.length === 0}>
+                  生成可编辑关键帧
+                </button>
+                {hasManualKeys && (
+                  <button className="btn ghost" style={{ fontSize: 12 }} onClick={clearKeyframes}>恢复自动</button>
+                )}
+                <div style={{ fontSize: 11, color: 'var(--muted)', marginTop: 4 }}>
+                  {hasManualKeys
+                    ? '手动模式：时间轴上双击添加、拖动改时间/缩放、右键删除'
+                    : '自动模式：缩放由鼠标轨迹驱动；时间轴可预览曲线'}
+                </div>
+              </div>
+            )}
             <div className="toggle-row">
               <span>光标点击特效</span>
               <input type="checkbox" checked={cursorEffects} onChange={(e) => setCursorEffects(e.target.checked)} />
+            </div>
+            <div className="toggle-row">
+              <span>自定义光标（平滑重绘）</span>
+              <input type="checkbox" checked={customCursor} onChange={(e) => setCustomCursor(e.target.checked)} disabled={(project.mouse ?? []).length === 0} />
+            </div>
+            <div className="toggle-row">
+              <span>光标聚光高亮</span>
+              <input type="checkbox" checked={cursorSpotlight} onChange={(e) => setCursorSpotlight(e.target.checked)} disabled={(project.mouse ?? []).length === 0} />
+            </div>
+            <div className="toggle-row">
+              <span>光标运动拖尾</span>
+              <input type="checkbox" checked={cursorTrail} onChange={(e) => setCursorTrail(e.target.checked)} disabled={(project.mouse ?? []).length === 0} />
+            </div>
+            <div className="toggle-row">
+              <span>显示按键</span>
+              <input type="checkbox" checked={showKeypresses} onChange={(e) => setShowKeypresses(e.target.checked)} disabled={(project.keys ?? []).length === 0} />
+            </div>
+            <div className="toggle-row">
+              <span>运动模糊（帧混合拖尾）</span>
+              <input type="checkbox" checked={motionBlur} onChange={(e) => setMotionBlur(e.target.checked)} />
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 6, marginBottom: 4 }}>
+              <label style={{ fontSize: 12, color: '#ccc', width: 64 }}>播放速度</label>
+              <input
+                type="range"
+                min={0.25}
+                max={4}
+                step={0.05}
+                value={speed}
+                onChange={(e) => setSpeed(parseFloat(e.target.value))}
+                style={{ flex: 1 }}
+              />
+              <span style={{ fontSize: 12, width: 38, textAlign: 'right' }}>{speed.toFixed(2)}×</span>
+            </div>
+            <div style={{ fontSize: 11, color: 'var(--muted)', marginBottom: 8 }}>
+              输出时长 ≈ {(editedDuration / Math.max(speed, 0.0001)).toFixed(1)}s（预览与导出同步）
+            </div>
+            <div className="toggle-row">
+              <span>音频降噪</span>
+              <input type="checkbox" checked={audioDenoise} onChange={(e) => setAudioDenoise(e.target.checked)} />
+            </div>
+            <div className="toggle-row">
+              <span>响度归一化（EBU R128）</span>
+              <input type="checkbox" checked={audioNormalize} onChange={(e) => setAudioNormalize(e.target.checked)} />
             </div>
             <div className="toggle-row">
               <span>导出时烧录字幕</span>
@@ -163,21 +1214,128 @@ export default function Editor(): JSX.Element {
             </div>
           </div>
 
+          <div className="panel-section">
+            <h4>背景音乐</h4>
+            {musicPath ? (
+              <>
+                <div style={{ fontSize: 12, color: '#aaa', marginBottom: 8, wordBreak: 'break-all' }}>
+                  {musicPath.split(/[\\/]/).pop()}
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 10 }}>
+                  <label style={{ fontSize: 12, color: '#ccc' }}>音量</label>
+                  <input
+                    type="range"
+                    min={0}
+                    max={1}
+                    step={0.01}
+                    value={musicVolume}
+                    onChange={(e) => onMusicVolume(parseFloat(e.target.value))}
+                    style={{ flex: 1 }}
+                  />
+                  <span style={{ fontSize: 12, width: 34, textAlign: 'right' }}>{Math.round(musicVolume * 100)}%</span>
+                </div>
+                <div className="toggle-row" style={{ marginBottom: 10 }}>
+                  <span>人声时自动压低音乐（闪避）</span>
+                  <input type="checkbox" checked={musicDucking} onChange={(e) => toggleMusicDucking(e.target.checked)} />
+                </div>
+                <button className="btn" onClick={removeMusic}>移除音乐</button>
+              </>
+            ) : (
+              <button className="btn" onClick={pickMusic}>选择音乐文件…</button>
+            )}
+          </div>
+
+          <div className="panel-section">
+            <h4>音量与淡入淡出</h4>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 10 }}>
+              <label style={{ fontSize: 12, color: '#ccc', width: 56 }}>人声音量</label>
+              <input
+                type="range"
+                min={0}
+                max={2}
+                step={0.01}
+                value={voiceVolume}
+                onChange={(e) => onVoiceVolume(parseFloat(e.target.value))}
+                style={{ flex: 1 }}
+              />
+              <span style={{ fontSize: 12, width: 40, textAlign: 'right' }}>{Math.round(voiceVolume * 100)}%</span>
+            </div>
+            <div style={{ display: 'flex', gap: 12, marginBottom: 6 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                <label style={{ fontSize: 12, color: '#ccc' }}>淡入</label>
+                <input
+                  type="number"
+                  min={0}
+                  max={30}
+                  step={0.1}
+                  value={fadeIn}
+                  onChange={(e) => onFade('fadeIn', parseFloat(e.target.value) || 0)}
+                  style={{ width: 60, background: 'var(--bg-3)', color: 'var(--text)', border: '1px solid var(--border)', borderRadius: 4, padding: 2 }}
+                />
+                <span style={{ fontSize: 11, color: 'var(--muted)' }}>秒</span>
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                <label style={{ fontSize: 12, color: '#ccc' }}>淡出</label>
+                <input
+                  type="number"
+                  min={0}
+                  max={30}
+                  step={0.1}
+                  value={fadeOut}
+                  onChange={(e) => onFade('fadeOut', parseFloat(e.target.value) || 0)}
+                  style={{ width: 60, background: 'var(--bg-3)', color: 'var(--text)', border: '1px solid var(--border)', borderRadius: 4, padding: 2 }}
+                />
+                <span style={{ fontSize: 11, color: 'var(--muted)' }}>秒</span>
+              </div>
+            </div>
+            <div style={{ fontSize: 11, color: 'var(--muted)' }}>
+              同时作用于画面（黑场过渡）与音频；预览与导出一致
+            </div>
+          </div>
+
           <div className="panel-section" style={{ marginTop: 'auto' }}>
             <h4>导出</h4>
             <div className="toggle-row" style={{ marginBottom: 10 }}>
               <span>分辨率宽</span>
-              <select value={outWidth} onChange={(e) => setOutWidth(+e.target.value)} style={{ background: 'var(--bg-3)', color: 'var(--text)', border: '1px solid var(--border)', borderRadius: 6, padding: '4px 8px' }}>
+              <select value={outWidth} onChange={(e) => setOutWidth(+e.target.value)} style={selectStyle}>
                 <option value={1920}>1920（1080p）</option>
                 <option value={2560}>2560（2K）</option>
                 <option value={3840}>3840（4K）</option>
                 <option value={1280}>1280（720p）</option>
               </select>
             </div>
+            <div className="toggle-row" style={{ marginBottom: 10 }}>
+              <span>帧率</span>
+              <select value={outFps} onChange={(e) => setOutFps(+e.target.value)} style={selectStyle} disabled={exporting}>
+                <option value={30}>30 fps</option>
+                <option value={60}>60 fps</option>
+              </select>
+            </div>
+            <div className="toggle-row" style={{ marginBottom: 10 }}>
+              <span>硬件加速编码</span>
+              <input type="checkbox" checked={hardwareEncode} onChange={(e) => setHardwareEncode(e.target.checked)} />
+            </div>
             {exporting && <div className="progress" style={{ marginBottom: 10 }}><div style={{ width: `${Math.round(progress * 100)}%` }} /></div>}
             <button className="btn primary" style={{ width: '100%' }} onClick={doExport} disabled={exporting}>
               {exporting ? `导出中 ${Math.round(progress * 100)}%` : '导出 MP4'}
             </button>
+            <div className="toggle-row" style={{ marginTop: 12, marginBottom: 8 }}>
+              <span>GIF 宽度</span>
+              <select value={gifWidth} onChange={(e) => setGifWidth(+e.target.value)} style={selectStyle} disabled={exporting}>
+                <option value={480}>480</option>
+                <option value={720}>720</option>
+                <option value={960}>960</option>
+                <option value={1280}>1280</option>
+              </select>
+            </div>
+            <button className="btn" style={{ width: '100%' }} onClick={doExportGif} disabled={exporting}>
+              导出 GIF（15fps，无音频）
+            </button>
+            {exporting && (
+              <button className="btn" style={{ width: '100%', marginTop: 8 }} onClick={cancelExport}>
+                取消导出
+              </button>
+            )}
           </div>
         </aside>
       </div>
@@ -185,15 +1343,36 @@ export default function Editor(): JSX.Element {
         <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 8 }}>
           <button className="btn" onClick={() => setPlaying((p) => !p)}>{playing ? '⏸ 暂停' : '▶ 播放'}</button>
           <span style={{ fontVariantNumeric: 'tabular-nums', color: 'var(--muted)' }}>{fmtTime(currentTime)} / {fmtTime(duration)}</span>
-          <span style={{ marginLeft: 'auto', color: 'var(--muted)', fontSize: 12 }}>点击字幕块可剪/恢复，点击时间轴任意位置跳转</span>
+          <span style={{ marginLeft: 'auto', color: 'var(--muted)', fontSize: 12 }}>
+            点击字幕块剪/恢复 · 视频轨道拖拽选区=手动剪辑 · 缩放轨道双击加关键帧
+          </span>
         </div>
         <Timeline
           duration={duration}
           currentTime={currentTime}
           subtitles={project.subtitles}
           removedSubs={removedSubs}
-          onSeek={(t) => { setCurrentTime(t); setPlaying(false) }}
+          manualCuts={manualCuts}
+          zoomKeyframes={displayZoomKeys}
+          autoZoom={autoZoom}
+          onSeek={(t) => {
+            setPlaying(false)
+            const clips = keepClipsRef.current
+            if (clips.length > 0 && !keepClipAtSource(t, clips)) {
+              const nxt = nextKeepStartAfter(t, clips)
+              setCurrentTime(nxt != null ? nxt : clipSourceEnd(clips[clips.length - 1]))
+            } else {
+              setCurrentTime(t)
+            }
+          }}
           onToggleSub={toggleSub}
+          onAddCut={onAddCut}
+          onRemoveCut={onRemoveCut}
+          onMoveKeyframe={onMoveKeyframe}
+          onAddKeyframe={onAddKeyframe}
+          onRemoveKeyframe={onRemoveKeyframe}
+          onBeginDrag={beginDrag}
+          onEndDrag={endDrag}
         />
       </div>
     </div>

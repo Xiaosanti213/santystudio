@@ -1,10 +1,23 @@
 import { contextBridge, ipcRenderer } from 'electron'
-import type { ExportOptions, ProjectMeta, RecordOptions } from '../shared/types'
+import type {
+  AppSettings,
+  Chapter,
+  ExportOptions,
+  MediaField,
+  MediaStatusEntry,
+  PackageResult,
+  ProjectMeta,
+  RecordOptions
+} from '../shared/types'
+import type { GifOptions } from '../main/ffmpeg'
+import type { HotkeyRegistrationResult } from '../main/hotkeys'
+import type { HotkeyAction } from '../shared/hotkeys'
 
 export interface SourceInfo {
   id: string
   name: string
   thumbnail: string
+  bounds: { x: number; y: number; w: number; h: number }
 }
 
 const api = {
@@ -13,9 +26,15 @@ const api = {
     ipcRenderer.invoke('record:start', opts),
   sendChunk: (sessionId: string, chunk: ArrayBuffer): void =>
     ipcRenderer.send('record:chunk', sessionId, chunk),
+  sendCameraChunk: (sessionId: string, chunk: ArrayBuffer): void =>
+    ipcRenderer.send('record:cameraChunk', sessionId, chunk),
   stopRecord: (sessionId: string): Promise<ProjectMeta> =>
     ipcRenderer.invoke('record:stop', sessionId),
+  pauseRecord: (sessionId: string): Promise<boolean> => ipcRenderer.invoke('record:pause', sessionId),
+  resumeRecord: (sessionId: string): Promise<boolean> => ipcRenderer.invoke('record:resume', sessionId),
   cancelRecord: (sessionId: string): void => ipcRenderer.send('record:cancel', sessionId),
+  globalHookAvailable: (): Promise<boolean> =>
+    ipcRenderer.invoke('record:globalHookAvailable'),
   markClick: (sessionId: string, button: 'left' | 'right' | 'double'): void =>
     ipcRenderer.send('record:click', sessionId, button),
 
@@ -23,12 +42,38 @@ const api = {
   getProject: (id: string): Promise<ProjectMeta> => ipcRenderer.invoke('project:get', id),
   saveProject: (meta: ProjectMeta): Promise<boolean> => ipcRenderer.invoke('project:save', meta),
   deleteProject: (id: string): Promise<boolean> => ipcRenderer.invoke('project:delete', id),
+  renameProject: (id: string, name: string): Promise<ProjectMeta | null> =>
+    ipcRenderer.invoke('project:rename', id, name),
   importVideo: (path: string): Promise<ProjectMeta> =>
     ipcRenderer.invoke('project:import', path),
+  importMusic: (id: string, path: string): Promise<ProjectMeta> =>
+    ipcRenderer.invoke('project:importMusic', id, path),
+  removeMusic: (id: string): Promise<ProjectMeta> =>
+    ipcRenderer.invoke('project:removeMusic', id),
+  mediaStatus: (id: string): Promise<MediaStatusEntry[] | null> =>
+    ipcRenderer.invoke('project:mediaStatus', id),
+  relocateMedia: (
+    id: string,
+    field: MediaField,
+    newPath: string,
+    copy?: boolean
+  ): Promise<ProjectMeta | null> =>
+    ipcRenderer.invoke('project:relocateMedia', id, field, newPath, copy),
+  consolidateProject: (id: string): Promise<ProjectMeta | null> =>
+    ipcRenderer.invoke('project:consolidate', id),
+  packageProject: (id: string): Promise<PackageResult | null> =>
+    ipcRenderer.invoke('project:package', id),
+  importProjectPackage: (): Promise<ProjectMeta | null> =>
+    ipcRenderer.invoke('project:importPackage'),
   transcribe: (id: string, language?: string): Promise<ProjectMeta['subtitles']> =>
     ipcRenderer.invoke('project:transcribe', id, language),
+  generateChapters: (id: string, hint?: string): Promise<Chapter[]> =>
+    ipcRenderer.invoke('project:chapters', id, hint),
   exportVideo: (options: ExportOptions): Promise<boolean> =>
     ipcRenderer.invoke('project:export', options),
+  exportGif: (options: ExportOptions, gifOptions: GifOptions): Promise<boolean> =>
+    ipcRenderer.invoke('project:exportGif', options, gifOptions),
+  cancelExport: (): Promise<boolean> => ipcRenderer.invoke('project:cancelExport'),
   onExportProgress: (cb: (p: number) => void): (() => void) => {
     const listener = (_e: unknown, p: number): void => cb(p)
     ipcRenderer.on('export:progress', listener)
@@ -36,8 +81,23 @@ const api = {
   },
 
   whisperStatus: () => ipcRenderer.invoke('whisper:status'),
+  llmStatus: () => ipcRenderer.invoke('llm:status'),
+  getSettings: (): Promise<AppSettings> => ipcRenderer.invoke('settings:get'),
+  encryptionAvailable: (): Promise<boolean> => ipcRenderer.invoke('settings:encryptionAvailable'),
+  saveSettings: (patch: Partial<AppSettings>): Promise<AppSettings> =>
+    ipcRenderer.invoke('settings:save', patch),
+  hotkeyStatus: (): Promise<HotkeyRegistrationResult[]> =>
+    ipcRenderer.invoke('settings:hotkeyStatus'),
+  onRecordHotkey: (cb: (action: HotkeyAction) => void): (() => void) => {
+    const listener = (_e: unknown, action: HotkeyAction): void => cb(action)
+    ipcRenderer.on('record:hotkey', listener)
+    return () => ipcRenderer.removeListener('record:hotkey', listener)
+  },
+  pickFile: (title: string): Promise<string | null> => ipcRenderer.invoke('settings:pickFile', title),
   saveVideoDialog: (): Promise<string | null> => ipcRenderer.invoke('dialog:saveVideo'),
+  saveGifDialog: (): Promise<string | null> => ipcRenderer.invoke('dialog:saveGif'),
   openVideoDialog: (): Promise<string | null> => ipcRenderer.invoke('dialog:openVideo'),
+  openAudioDialog: (): Promise<string | null> => ipcRenderer.invoke('dialog:openAudio'),
   quit: (): void => ipcRenderer.send('app:quit')
 }
 
