@@ -11,7 +11,7 @@ asarUnpack:
 
 publish:
   provider: github
-  owner: santystudio
+  owner: Xiaosanti213
   repo: santystudio
   releaseType: release
 

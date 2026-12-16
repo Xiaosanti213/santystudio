@@ -109,11 +109,9 @@ npm run dist:mac:universal
 
 产物位于 `release/` 目录，例如 `release/SantyStudio-0.1.0-arm64.dmg`。
 
-> ⚠️ **打包前请确认图标存在**：`electron-builder.yml` 引用了 `build/icon.icns`（mac）和 `build/icon.ico`（win），但当前 `build/` 目录只有 `entitlements.mac.plist`。缺失图标会导致打包失败。请自行准备：
+> ⚠️ **建议自行提供应用图标**：`electron-builder.yml` 引用了 `build/icon.icns`（mac）和 `build/icon.ico`（win），但当前 `build/` 目录只有 `entitlements.mac.plist`。图标缺失**不会导致打包失败**，electron-builder 会回退到默认 Electron 图标并打印一条 `default Electron icon is used` 警告；为成品美观建议自行准备：
 > - `build/icon.icns`：macOS 图标（建议 1024×1024 源图生成）。
-> - `build/icon.ico`：Windows 图标。
->
-> 临时不提供图标时可注释掉 `electron-builder.yml` 中的 `icon` 字段，使用 Electron 默认图标。
+> - `build/icon.ico`：Windows 图标（建议包含 256×256）。
 
 ### macOS 权限与签名
 
@@ -143,16 +141,23 @@ npm run dist:mac   # electron-builder 会自动签名 + 公证
 ### Windows
 
 ```bash
-npx electron-builder --win --x64
-# 或在 package.json 中补充脚本后：npm run dist:win
+npm run dist:win
 ```
 
 产物：`release/SantyStudio Setup 0.1.0.exe`（NSIS 安装包）。
 
+> **Windows 打包缓存自动修复**：electron-builder 首次打包会下载 `winCodeSign` 等工具到 `%LOCALAPPDATA%\electron-builder\Cache\`。该工具包内含 macOS 的 dylib 符号链接，在**非管理员 / 未开启「开发者模式」**的 Windows 上，7-Zip 无法创建符号链接，会导致解压失败、打包中止（报错 `Cannot create symbolic link : 客户端没有所需的特权`）。
+>
+> 项目已在打包脚本前接入 [`scripts/prepare-builder-cache.cjs`](./scripts/prepare-builder-cache.cjs)：它会预解压缓存并把符号链接失败留下的 0 字节占位文件用同目录真实文件填充，使 electron-builder 命中缓存、跳过下载。直接 `npm run dist:win` 即可，无需手动干预。
+>
+> 若仍遇到同类问题，可任选其一：
+> 1. 以管理员身份运行终端，或在「设置 → 隐私和安全性 → 开发者选项」中开启**开发者模式**（允许创建符号链接），然后删除 `%LOCALAPPDATA%\electron-builder\Cache\winCodeSign` 重新打包；
+> 2. 设置环境变量 `ELECTRON_BUILDER_CACHE` 指向一个已有完整缓存的目录。
+
 ### Linux
 
 ```bash
-npx electron-builder --linux --x64
+npm run dist:linux
 ```
 
 产物：`release/SantyStudio-0.1.0.AppImage`。赋予执行权限后双击运行：
@@ -258,8 +263,9 @@ export SANTY_LLM_MODEL=gpt-4o-mini                    # 可选
 | `npm run pack` | 编译并生成未打包的应用目录（`--dir`） |
 | `npm run dist:mac` | 编译并打包 macOS arm64 dmg |
 | `npm run dist:mac:universal` | 编译并打包 macOS 通用 dmg |
-| `npx electron-builder --win` | 打包 Windows（见上） |
-| `npx electron-builder --linux` | 打包 Linux（见上） |
+| `npm run dist:win` | 编译并打包 Windows NSIS 安装包（自动修复 winCodeSign 缓存） |
+| `npm run dist:linux` | 编译并打包 Linux AppImage |
+| `npm run release` | 编译并打包，同时发布到 GitHub Releases（需设置 `GH_TOKEN`） |
 
 ---
 
@@ -312,8 +318,11 @@ A：首次录制需在「系统设置 → 隐私与安全性」中授予「屏�
 **Q：启动报错 `Cannot find module 'uiohook-napi'` 或钩子不工作？**
 A：原生模块需匹配当前 Electron 的 ABI，执行 `npx electron-rebuild` 后重试。
 
-**Q：打包报 `icon.icns` 找不到？**
-A：见上方「打包分发」说明，补充 `build/icon.icns` / `build/icon.ico` 或临时注释 `electron-builder.yml` 中的 `icon` 字段。
+**Q：打包提示 `default Electron icon is used`？**
+A：这只是警告，不会导致打包失败。缺少 `build/icon.icns`（mac）/ `build/icon.ico`（win）时 electron-builder 会使用默认图标，补充对应图标文件即可消除。
+
+**Q：Windows 打包报 `Cannot create symbolic link : 客户端没有所需的特权`？**
+A：这是 electron-builder 下载的 `winCodeSign` 缓存解压失败（其内含 macOS dylib 符号链接，普通 Windows 权限无法创建）。`npm run dist:win` 已内置 `scripts/prepare-builder-cache.cjs` 自动修复，通常无需处理；若仍失败，以管理员身份运行终端或开启 Windows「开发者模式」后，删除 `%LOCALAPPDATA%\electron-builder\Cache\winCodeSign` 重新打包即可。
 
 **Q：字幕生成提示「未配置本地 Whisper」？**
 A：确认 `whisper-cpp` 在 PATH 中，且 `userData/models/` 下存在对应型号的 `ggml-{model}.bin`，详见「AI 能力配置」。

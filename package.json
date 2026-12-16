@@ -20,12 +20,14 @@
     "typecheck": "npm run typecheck:node && npm run typecheck:web",
     "test": "node --experimental-strip-types --import ./test/loader.mjs --test \"test/*.test.ts\"",
     "lint": "node ./node_modules/eslint/bin/eslint.js . --ext .ts,.tsx",
-    "pack": "electron-vite build && electron-builder --dir",
-    "dist": "electron-vite build && electron-builder",
-    "dist:mac": "electron-vite build && electron-builder --mac --arm64",
-    "dist:mac:universal": "electron-vite build && electron-builder --mac --universal",
-    "dist:win": "electron-vite build && electron-builder --win",
-    "dist:linux": "electron-vite build && electron-builder --linux"
+    "pack": "node scripts/prepare-builder-cache.cjs && electron-vite build && electron-builder --dir --publish never",
+    "dist": "node scripts/prepare-builder-cache.cjs && electron-vite build && electron-builder --publish never",
+    "dist:mac": "node scripts/prepare-builder-cache.cjs && electron-vite build && electron-builder --mac --arm64 --publish never",
+    "dist:mac:universal": "node scripts/prepare-builder-cache.cjs && electron-vite build && electron-builder --mac --universal --publish never",
+    "dist:win": "node scripts/prepare-builder-cache.cjs && electron-vite build && electron-builder --win --publish never",
+    "dist:linux": "node scripts/prepare-builder-cache.cjs && electron-vite build && electron-builder --linux --publish never",
+    "dist:all": "node scripts/prepare-builder-cache.cjs && electron-vite build && electron-builder -mwl --publish never",
+    "release": "node scripts/prepare-builder-cache.cjs && electron-vite build && electron-builder --publish always"
   },
   "dependencies": {
     "@electron-toolkit/preload": "^3.0.1",
