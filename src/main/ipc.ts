@@ -31,6 +31,8 @@ import { sanitizeFileName } from '../shared/project-name'
 import { exportVideo, exportGif, probe, isExportAborted } from './ffmpeg'
 import { transcribe, whisperStatus } from './whisper'
 import type { TranscribeOptions } from './whisper'
+import { checkWhisperSetup, downloadModel, installWhisperBin } from './whisper-setup'
+import { isValidWhisperModel } from '../shared/whisper-setup'
 import { detectFillerWords, generateChapters, generateEditDraft, llmStatus } from './llm'
 import type { EditDraft, EditSkill } from '../shared/types'
 import type { FillerResult } from '../shared/filler'
@@ -353,6 +355,16 @@ export function registerIpcHandlers(): void {
   })
 
   ipcMain.handle('whisper:status', () => whisperStatus(loadSettings().whisperModel))
+  // In-app one-click Whisper preparation: end users who download the .dmg get
+  // no binary/model bundled, so Settings/Editor expose buttons that drive
+  // these. Download progress is streamed over the `whisper:progress` channel;
+  // the invoke resolves only on completion (or after every mirror fails).
+  ipcMain.handle('whisper:check', () => checkWhisperSetup())
+  ipcMain.handle('whisper:downloadModel', async (e, model: string) => {
+    if (!isValidWhisperModel(model)) throw new Error(`不支持的模型: ${model}`)
+    return downloadModel(model, (p) => e.sender.send('whisper:progress', p))
+  })
+  ipcMain.handle('whisper:installBin', () => installWhisperBin())
   ipcMain.handle('llm:status', () => llmStatus())
 
   ipcMain.handle('settings:get', () => loadSettings())

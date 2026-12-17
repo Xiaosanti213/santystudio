@@ -2,6 +2,9 @@ import { useEffect, useState } from 'react'
 import { useSettings } from '../store/settings'
 import { useStore } from '../store/useStore'
 import { toast } from '../store/toast'
+import { formatBytes } from '../../../shared/audio-check'
+import { isValidWhisperModel } from '../../../shared/whisper-setup'
+import type { WhisperDownloadProgress, WhisperSetupReport } from '../../../shared/whisper-setup'
 import {
   DEFAULT_HOTKEYS,
   acceleratorLabel,
@@ -23,6 +26,7 @@ export default function Settings(): JSX.Element {
   const loaded = useSettings((s) => s.loaded)
   const load = useSettings((s) => s.load)
   const update = useSettings((s) => s.update)
+  const refreshStatus = useSettings((s) => s.refreshStatus)
   const whisper = useSettings((s) => s.whisper)
   const llm = useSettings((s) => s.llm)
   const encryptionAvailable = useSettings((s) => s.encryptionAvailable)
@@ -32,6 +36,11 @@ export default function Settings(): JSX.Element {
   // Which binding is being captured ('toggle' | 'pause') or null when idle.
   const [capturing, setCapturing] = useState<'toggle' | 'pause' | null>(null)
   const [hotkeyStatus, setHotkeyStatus] = useState<HotkeyStatusEntry[] | null>(null)
+  // In-app one-click Whisper prep state (download progress, install busy, probe).
+  const [setup, setSetup] = useState<WhisperSetupReport | null>(null)
+  const [downloading, setDownloading] = useState(false)
+  const [dlProgress, setDlProgress] = useState<WhisperDownloadProgress | null>(null)
+  const [installBusy, setInstallBusy] = useState(false)
   // navigator.platform returns "MacIntel" on macOS, "Win32" on Windows — enough
   // to pick the right modifier glyphs (⌘ vs Ctrl) for hotkey labels.
   const platform: NodeJS.Platform = /Mac/.test(navigator.platform) ? 'darwin' : 'win32'
@@ -55,6 +64,58 @@ export default function Settings(): JSX.Element {
   useEffect(() => {
     if (loaded) refreshHotkeyStatus()
   }, [loaded])
+
+  const refreshSetup = async (): Promise<void> => {
+    try {
+      setSetup(await window.api.checkWhisperSetup())
+    } catch {
+      /* ignore */
+    }
+  }
+
+  useEffect(() => {
+    if (loaded) refreshSetup()
+  }, [loaded])
+
+  useEffect(() => window.api.onWhisperProgress(setDlProgress), [])
+
+  const handleDownloadModel = async (): Promise<void> => {
+    const model = local.whisperModel
+    if (!isValidWhisperModel(model)) {
+      toast.error('不支持的模型')
+      return
+    }
+    setDownloading(true)
+    setDlProgress(null)
+    try {
+      const res = await window.api.downloadWhisperModel(model)
+      toast.success(`模型已下载 ← ${new URL(res.mirror).host}`)
+      await refreshStatus()
+      await refreshSetup()
+    } catch (e) {
+      toast.error('模型下载失败：' + String(e))
+    } finally {
+      setDownloading(false)
+    }
+  }
+
+  const handleInstallBin = async (): Promise<void> => {
+    setInstallBusy(true)
+    try {
+      const res = await window.api.installWhisperBin()
+      if (res.ok && res.binPath) {
+        await update({ whisperBin: res.binPath })
+        toast.success('whisper-cpp 已安装并配置')
+        await refreshSetup()
+      } else {
+        toast.error(res.reason || '安装失败')
+      }
+    } catch (e) {
+      toast.error('安装失败：' + String(e))
+    } finally {
+      setInstallBusy(false)
+    }
+  }
 
   // While capturing, swallow every keydown and convert it into an accelerator.
   // Pure-modifier presses are ignored (wait for the primary key); Esc cancels.
@@ -176,6 +237,35 @@ export default function Settings(): JSX.Element {
             <option value="medium">medium</option>
             <option value="large-v3">large-v3</option>
           </select>
+        </div>
+        <div className="field">
+          <label>一键准备</label>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+            <button className="btn primary" disabled={downloading || installBusy} onClick={handleDownloadModel}>
+              {downloading ? '下载中…' : setup?.modelReady ? '重新下载模型' : '下载模型'}
+            </button>
+            {setup?.canAutoInstallBin && (
+              <button className="btn" disabled={downloading || installBusy} onClick={handleInstallBin}>
+                {installBusy ? '安装中…' : setup?.binReady ? '重新安装 whisper-cpp' : '安装 whisper-cpp'}
+              </button>
+            )}
+            {downloading && dlProgress && !dlProgress.finished && (
+              <span className="hint" style={{ fontSize: 12 }}>
+                {dlProgress.percent != null ? `${dlProgress.percent}%` : formatBytes(dlProgress.receivedBytes)}
+                {dlProgress.totalBytes ? ` / ${formatBytes(dlProgress.totalBytes)}` : ''}
+                {' '}← {dlProgress.mirror.replace('https://', '')}
+              </span>
+            )}
+          </div>
+          {setup && !setup.ready && (
+            <p className="hint" style={{ marginTop: 6 }}>
+              {setup.canAutoInstallBin
+                ? '点「安装 whisper-cpp」+「下载模型」即可开始离线转写，全程无需命令行。'
+                : setup.platform === 'darwin'
+                  ? '未检测到 Homebrew，请到 brew.sh 安装后重试；或手动 brew install whisper-cpp 再点「浏览」选择。'
+                  : '请手动安装 whisper.cpp 后点「浏览」选择可执行文件，再点「下载模型」。'}
+            </p>
+          )}
         </div>
         <p className="hint">将 ggml-{local.whisperModel}.bin 放入模型目录即可识别。当前模型路径：{whisper?.modelPath}</p>
       </div>

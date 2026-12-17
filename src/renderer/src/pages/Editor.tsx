@@ -254,7 +254,7 @@ export default function Editor(): JSX.Element {
     } catch (e) {
       const msg = String(e)
       if (msg.includes('Whisper') || msg.includes('whisper') || msg.includes('not ready') || msg.includes('未就绪')) {
-        toast.error('本地 Whisper 未就绪，请在 设置 中配置可执行文件与模型')
+        toast.error('本地 Whisper 未就绪，点上方「去设置一键准备」下载模型并安装引擎')
       } else {
         toast.error('字幕生成失败：' + msg)
       }
@@ -850,10 +850,15 @@ export default function Editor(): JSX.Element {
         <aside className="side-panel">
           <div className="panel-section">
             <h4>AI 字幕</h4>
-            <div style={{ marginBottom: 10, display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+            <div style={{ marginBottom: 10, display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
               <span className={`badge ${whisper?.ready ? 'ok' : 'warn'}`}>
-                {whisper?.ready ? '本地模型就绪' : 'Whisper 未就绪（请在设置中配置）'}
+                {whisper?.ready ? '本地模型就绪' : 'Whisper 未就绪'}
               </span>
+              {!whisper?.ready && (
+                <button className="btn" style={{ padding: '2px 10px', fontSize: 11 }} onClick={() => setView('settings')}>
+                  去设置一键准备
+                </button>
+              )}
             </div>
             <div style={{ display: 'flex', gap: 8 }}>
               <button className="btn primary" onClick={() => genSubs('zh')} disabled={transcribing}>

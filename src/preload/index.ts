@@ -17,6 +17,12 @@ import type { HotkeyRegistrationResult } from '../main/hotkeys'
 import type { MetricsSnapshot } from '../main/metrics'
 import type { HotkeyAction } from '../shared/hotkeys'
 import type { FillerResult } from '../shared/filler'
+import type {
+  WhisperDownloadProgress,
+  WhisperInstallResult,
+  WhisperModel,
+  WhisperSetupReport
+} from '../shared/whisper-setup'
 
 export interface SourceInfo {
   id: string
@@ -104,6 +110,18 @@ const api = {
   },
 
   whisperStatus: () => ipcRenderer.invoke('whisper:status'),
+  // In-app one-click Whisper preparation: download the model (progress streamed
+  // over `whisper:progress`) or brew-install whisper-cpp on macOS — so an end
+  // user who downloaded the .dmg never needs to run `npm run setup`.
+  checkWhisperSetup: (): Promise<WhisperSetupReport> => ipcRenderer.invoke('whisper:check'),
+  downloadWhisperModel: (model: WhisperModel): Promise<{ mirror: string; modelPath: string }> =>
+    ipcRenderer.invoke('whisper:downloadModel', model),
+  installWhisperBin: (): Promise<WhisperInstallResult> => ipcRenderer.invoke('whisper:installBin'),
+  onWhisperProgress: (cb: (p: WhisperDownloadProgress) => void): (() => void) => {
+    const listener = (_e: unknown, p: WhisperDownloadProgress): void => cb(p)
+    ipcRenderer.on('whisper:progress', listener)
+    return () => ipcRenderer.removeListener('whisper:progress', listener)
+  },
   llmStatus: () => ipcRenderer.invoke('llm:status'),
   getSettings: (): Promise<AppSettings> => ipcRenderer.invoke('settings:get'),
   encryptionAvailable: (): Promise<boolean> => ipcRenderer.invoke('settings:encryptionAvailable'),
