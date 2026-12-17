@@ -77,6 +77,8 @@ interface PersistedSession {
   startedAt: number
   videoOffset?: number
   cameraOffset?: number
+  micOffset?: number
+  systemOffset?: number
 }
 
 const active = new Map<string, ActiveSession>()
@@ -220,7 +222,9 @@ function writeSessionMarker(session: ActiveSession): void {
       options: session.options,
       startedAt: session.startedAt,
       videoOffset: session.videoOffset,
-      cameraOffset: session.cameraOffset
+      cameraOffset: session.cameraOffset,
+      micOffset: session.micOffset,
+      systemOffset: session.systemOffset
     } satisfies PersistedSession),
     'utf8'
   )
@@ -594,8 +598,8 @@ export async function recoverOrphanedSessions(): Promise<void> {
         cameraOffset,
         micPath,
         systemPath,
-        micOffset: 0,
-        systemOffset: 0
+        micOffset: persisted.micOffset ?? 0,
+        systemOffset: persisted.systemOffset ?? 0
       })
       persistSessionMeta({
         id: dirName,

@@ -81,7 +81,9 @@ export function draftToPatch(
   const highlights: Highlight[] = draft.highlights
     .filter((h) => enabled.has(h.id))
     .map((h) => ({ id: h.id, start: h.start, end: h.end, label: h.label }))
-  patch.highlights = highlights
+  if (highlights.length > 0) {
+    patch.highlights = [...(project.highlights ?? []), ...highlights]
+  }
 
   return patch
 }

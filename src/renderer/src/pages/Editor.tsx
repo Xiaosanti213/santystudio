@@ -286,10 +286,10 @@ export default function Editor(): JSX.Element {
       setDraftEnabled(enabled)
       const st = draftStats(d, enabled)
       if (st.deletionCount === 0 && st.chapterCount === 0 && st.highlightCount === 0 && st.zoomCount === 0) {
-        toast.info('AI 暂未生成可应用的剪辑建议')
+        toast.info('暂未生成可应用的剪辑建议')
       } else {
         toast.info(
-          `AI 方案就绪：剪掉 ${st.deletionCount} 段 · ${st.chapterCount} 章节 · ${st.highlightCount} 高光 · ${st.zoomCount} 缩放`
+          `${d.source === 'llm' ? '模型' : '规则兜底'}方案就绪：剪掉 ${st.deletionCount} 段 · ${st.chapterCount} 章节 · ${st.highlightCount} 高光 · ${st.zoomCount} 缩放`
         )
       }
     } catch (e) {
@@ -962,6 +962,11 @@ export default function Editor(): JSX.Element {
 
             {draft && (
               <div style={{ marginTop: 10, border: '1px solid var(--border)', borderRadius: 6, padding: 8, background: 'var(--bg-3)' }}>
+                <div style={{ fontSize: 11, color: draft.source === 'llm' ? 'var(--accent)' : '#fbbf24', marginBottom: 6 }}>
+                  {draft.source === 'llm'
+                    ? '来源：已配置的 LLM 模型'
+                    : '来源：本地规则兜底（未调用模型或模型请求失败；只建议静音删减与启发式标记）'}
+                </div>
                 {draft.summary && <p style={{ fontSize: 11, color: 'var(--muted)', margin: '0 0 6px' }}>{draft.summary}</p>}
                 {(() => {
                   const st = draftStats(draft, draftEnabled)
@@ -983,6 +988,42 @@ export default function Editor(): JSX.Element {
                         </label>
                       ))}
                     </div>
+                  </div>
+                )}
+                {draft.chapters.length > 0 && (
+                  <div style={{ marginBottom: 6 }}>
+                    <div style={{ fontSize: 11, fontWeight: 600, marginBottom: 4 }}>章节建议</div>
+                    {draft.chapters.map((c) => (
+                      <label key={c.id} className="subtitle-item" style={{ cursor: 'pointer', display: 'flex', alignItems: 'center' }}>
+                        <input type="checkbox" checked={draftEnabled.has(c.id)} onChange={() => toggleDraftId(c.id)} style={{ marginRight: 6 }} />
+                        <span className="time">{fmtTime(c.start)}</span>
+                        <span style={{ flex: 1, fontSize: 11 }}>{c.title}</span>
+                      </label>
+                    ))}
+                  </div>
+                )}
+                {draft.highlights.length > 0 && (
+                  <div style={{ marginBottom: 6 }}>
+                    <div style={{ fontSize: 11, fontWeight: 600, marginBottom: 4 }}>高光建议</div>
+                    {draft.highlights.map((h) => (
+                      <label key={h.id} className="subtitle-item" style={{ cursor: 'pointer', display: 'flex', alignItems: 'center' }}>
+                        <input type="checkbox" checked={draftEnabled.has(h.id)} onChange={() => toggleDraftId(h.id)} style={{ marginRight: 6 }} />
+                        <span className="time">{fmtTime(h.start)}–{fmtTime(h.end)}</span>
+                        <span style={{ flex: 1, fontSize: 11 }}>{h.label} · {h.reason}</span>
+                      </label>
+                    ))}
+                  </div>
+                )}
+                {draft.zooms.length > 0 && (
+                  <div style={{ marginBottom: 6 }}>
+                    <div style={{ fontSize: 11, fontWeight: 600, marginBottom: 4 }}>缩放建议</div>
+                    {draft.zooms.map((z) => (
+                      <label key={z.id} className="subtitle-item" style={{ cursor: 'pointer', display: 'flex', alignItems: 'center' }}>
+                        <input type="checkbox" checked={draftEnabled.has(z.id)} onChange={() => toggleDraftId(z.id)} style={{ marginRight: 6 }} />
+                        <span className="time">{fmtTime(z.t)}</span>
+                        <span style={{ flex: 1, fontSize: 11 }}>{z.zoom.toFixed(1)}× · {z.reason}</span>
+                      </label>
+                    ))}
                   </div>
                 )}
                 <button className="btn" style={{ width: '100%', marginTop: 6 }} onClick={applyDraft} disabled={draftEnabled.size === 0}>

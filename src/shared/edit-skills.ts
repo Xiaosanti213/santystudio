@@ -55,11 +55,9 @@ function uid(prefix: string): string {
   return `${prefix}-${Date.now().toString(36)}-${idCounter.toString(36)}`
 }
 
-export function transcriptText(subs: SubtitleSegment[], max = 600): string {
-  return subs
-    .slice(0, max)
-    .map((s) => `[${s.start.toFixed(1)}s] ${s.text}`)
-    .join('\n')
+export function transcriptText(subs: SubtitleSegment[], max?: number): string {
+  const selected = typeof max === 'number' ? subs.slice(0, max) : subs
+  return selected.map((s) => `[${s.start.toFixed(1)}s] ${s.text}`).join('\n')
 }
 
 export function buildDraftPrompt(
@@ -127,6 +125,7 @@ export function heuristicEditDraft(
 ): EditDraft {
   const empty: EditDraft = {
     skill,
+    source: 'heuristic',
     summary: '',
     deletions: [],
     chapters: [],
@@ -138,10 +137,8 @@ export function heuristicEditDraft(
   const minGap = skill === 'short' ? 0.8 : 1.2
   const padding = 0.2
   const voiced = voicedSpans(subs)
-
   const deletions: DraftDeletion[] = []
   let cursor = 0
-  let idx = 0
   const pushGap = (gapStart: number, gapEnd: number): void => {
     const cutStart = Math.min(gapStart + padding, gapEnd)
     const cutEnd = Math.max(gapEnd - padding, cutStart)
@@ -158,31 +155,8 @@ export function heuristicEditDraft(
   for (const [s, e] of voiced) {
     pushGap(cursor, Math.min(s, duration))
     cursor = Math.max(cursor, e)
-    idx += 1
   }
   pushGap(cursor, duration)
-
-  if (skill === 'short') {
-    const byLen = [...subs].sort((a, b) => b.end - b.start - (a.end - a.start))
-    for (const s of byLen.slice(0, 2)) {
-      const span = s.end - s.start
-      if (span > 4) {
-        const mid = s.start + span / 2
-        const cutStart = mid - 0.6
-        const cutEnd = mid + 0.6
-        if (!deletions.some((d) => cutStart < d.end && d.start < cutEnd)) {
-          deletions.push({
-            id: uid('del'),
-            start: Math.max(s.start, cutStart),
-            end: Math.min(s.end, cutEnd),
-            reason: '短视频节奏：精简冗长句',
-            subIds: []
-          })
-        }
-      }
-    }
-    deletions.sort((a, b) => a.start - b.start)
-  }
 
   const chapters: Chapter[] = []
   if (subs.length >= 6) {
@@ -218,6 +192,7 @@ export function heuristicEditDraft(
 
   return {
     skill,
+    source: 'heuristic',
     summary:
       deletions.length > 0
         ? `检测到 ${deletions.length} 处可精简片段（长静音/冗余），建议 ${chapters.length} 个章节。`

@@ -40,7 +40,7 @@ export interface FillerResult {
 export function normalizeToken(t: string): string {
   return (t || '')
     .toLowerCase()
-    .replace(/[\s，。、！？；：,.!?;:~…""''\-—_()（）\[\]【】]/g, '')
+    .replace(/[\s，。、！？；：,.!?;:~…""''\-—_()（）\x5B\x5D【】]/g, '')
     .trim()
 }
 

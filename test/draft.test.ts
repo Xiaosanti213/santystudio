@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { heuristicEditDraft, EDIT_SKILLS, buildDraftPrompt, subsInside } from '../src/shared/edit-skills.ts'
+import { heuristicEditDraft, EDIT_SKILLS, buildDraftPrompt, subsInside, transcriptText } from '../src/shared/edit-skills.ts'
 import { draftToPatch, allDraftIds, draftStats } from '../src/renderer/src/lib/draft.ts'
 import type { EditDraft, ManualCut, MousePoint, ProjectMeta, SubtitleSegment } from '../src/shared/types.ts'
 
@@ -54,6 +54,11 @@ test('EDIT_SKILLS exposes four reusable skills', () => {
   }
 })
 
+test('short-skill heuristic never cuts through a voiced subtitle', () => {
+  const draft = heuristicEditDraft([seg('spoken', 0, 8, 'a complete spoken sentence')], 8, 'short')
+  assert.equal(draft.deletions.length, 0)
+})
+
 test('buildDraftPrompt instructs JSON and includes the transcript', () => {
   const subs = [seg('a', 0, 2, 'hello'), seg('b', 3, 5, 'world')]
   const { system, user } = buildDraftPrompt('tutorial', 'make it snappy', subs, 5)
@@ -64,6 +69,12 @@ test('buildDraftPrompt instructs JSON and includes the transcript', () => {
   assert.match(user, /chapters/)
   assert.match(user, /highlights/)
   assert.match(user, /zooms/)
+})
+
+test('transcriptText includes later subtitle segments unless a limit is explicitly supplied', () => {
+  const subs = Array.from({ length: 601 }, (_, i) => seg(`s${i}`, i, i + 1, `line-${i}`))
+  assert.match(transcriptText(subs), /line-600/)
+  assert.doesNotMatch(transcriptText(subs, 600), /line-600/)
 })
 
 test('subsInside returns ids of segments fully contained in a span', () => {
@@ -87,6 +98,7 @@ test('heuristicEditDraft finds silent gaps and proposes chapters + highlights', 
 
 test('heuristicEditDraft returns an empty draft when there are no subtitles', () => {
   const draft = heuristicEditDraft([], 10, 'short')
+  assert.equal(draft.source, 'heuristic')
   assert.equal(draft.deletions.length, 0)
   assert.equal(draft.chapters.length, 0)
   assert.equal(draft.highlights.length, 0)
@@ -96,6 +108,7 @@ test('heuristicEditDraft returns an empty draft when there are no subtitles', ()
 function makeDraft(over: Partial<EditDraft> = {}): EditDraft {
   return {
     skill: 'tutorial',
+    source: 'llm',
     summary: 's',
     deletions: [
       { id: 'd1', start: 2, end: 5, reason: 'pause', subIds: ['s2'] },
@@ -199,8 +212,22 @@ test('draftToPatch honors the enabled set and skips disabled suggestions', () =>
   assert.equal((patch.manualCuts ?? [])[0].start, 10)
   assert.equal(patch.removedSubs?.length, 0)
   assert.equal(patch.chapters, undefined)
-  assert.deepEqual(patch.highlights ?? [], [])
+  assert.equal(patch.highlights, undefined)
   assert.equal(patch.zoomKeyframes, undefined)
+})
+
+test('draftToPatch preserves existing highlights when no new highlight is selected', () => {
+  const project = baseProject({ highlights: [{ id: 'existing', start: 1, end: 2, label: 'Keep me' }] })
+  const draft = makeDraft()
+  const patch = draftToPatch(draft, new Set(['d1']), project, [])
+  assert.equal(patch.highlights, undefined)
+})
+
+test('draftToPatch appends selected highlights without replacing existing ones', () => {
+  const project = baseProject({ highlights: [{ id: 'existing', start: 1, end: 2, label: 'Keep me' }] })
+  const draft = makeDraft()
+  const patch = draftToPatch(draft, new Set(['h1']), project, [])
+  assert.deepEqual(patch.highlights?.map((h) => h.id), ['existing', 'h1'])
 })
 
 test('draftStats counts only enabled suggestions and sums removed seconds', () => {

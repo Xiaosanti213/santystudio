@@ -100,7 +100,12 @@ function clamp(v: number, lo: number, hi: number): number {
   return Math.max(lo, Math.min(hi, v))
 }
 
-function parseDraft(raw: string, skill: EditSkill, subs: SubtitleSegment[]): EditDraft | null {
+export function parseDraft(
+  raw: string,
+  skill: EditSkill,
+  subs: SubtitleSegment[],
+  duration: number
+): EditDraft | null {
   const start = raw.indexOf('{')
   const end = raw.lastIndexOf('}')
   if (start < 0 || end <= start) return null
@@ -116,11 +121,13 @@ function parseDraft(raw: string, skill: EditSkill, subs: SubtitleSegment[]): Edi
   } catch {
     return null
   }
+  const inDuration = (value: unknown): value is number =>
+    typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= duration
 
   const deletions: DraftDeletion[] = Array.isArray(obj.deletions)
     ? (obj.deletions as Array<Record<string, unknown>>)
         .filter(
-          (d) => typeof d.start === 'number' && typeof d.end === 'number' && (d.end as number) > (d.start as number)
+          (d) => inDuration(d.start) && inDuration(d.end) && d.end > d.start
         )
         .map((d) => {
           const s = d.start as number
@@ -137,7 +144,7 @@ function parseDraft(raw: string, skill: EditSkill, subs: SubtitleSegment[]): Edi
 
   const chapters: Chapter[] = Array.isArray(obj.chapters)
     ? (obj.chapters as Array<Record<string, unknown>>)
-        .filter((c) => typeof c.title === 'string' && typeof c.start === 'number')
+        .filter((c) => typeof c.title === 'string' && inDuration(c.start))
         .map((c) => ({ id: randomUUID(), title: c.title as string, start: c.start as number }))
         .sort((a, b) => a.start - b.start)
     : []
@@ -146,9 +153,7 @@ function parseDraft(raw: string, skill: EditSkill, subs: SubtitleSegment[]): Edi
     ? (obj.highlights as Array<Record<string, unknown>>)
         .filter(
           (h) =>
-            typeof h.start === 'number' &&
-            typeof h.end === 'number' &&
-            (h.end as number) > (h.start as number)
+            inDuration(h.start) && inDuration(h.end) && h.end > h.start
         )
         .map((h) => ({
           id: randomUUID(),
@@ -162,7 +167,7 @@ function parseDraft(raw: string, skill: EditSkill, subs: SubtitleSegment[]): Edi
 
   const zooms: DraftZoom[] = Array.isArray(obj.zooms)
     ? (obj.zooms as Array<Record<string, unknown>>)
-        .filter((z) => typeof z.t === 'number' && typeof z.zoom === 'number')
+        .filter((z) => inDuration(z.t) && typeof z.zoom === 'number' && Number.isFinite(z.zoom))
         .map((z) => ({
           id: randomUUID(),
           t: z.t as number,
@@ -180,6 +185,7 @@ function parseDraft(raw: string, skill: EditSkill, subs: SubtitleSegment[]): Edi
 
   return {
     skill,
+    source: 'llm',
     summary: typeof obj.summary === 'string' ? obj.summary : '',
     deletions,
     chapters,
@@ -231,7 +237,7 @@ async function chatDraft(
     if (!res.ok) return null
     const data = (await res.json()) as { choices?: { message?: { content?: string } }[] }
     const content = data?.choices?.[0]?.message?.content || ''
-    const draft = parseDraft(content, skill, subs)
+    const draft = parseDraft(content, skill, subs, duration)
     if (!draft) return null
     return { ...draft, zooms: resolveZoomCoords(draft.zooms, mouse) }
   } catch {
@@ -252,22 +258,22 @@ export async function generateEditDraft(
   return heuristicEditDraft(subs, duration, skill)
 }
 
-const FILLER_MAX_SEGMENTS = 400
+const FILLER_BATCH_SIZE = 400
 
-function parseFillerJudgement(raw: string): Array<{ index: number; fillers: string[] }> {
+export function parseFillerJudgement(raw: string): Array<{ index: number; fillers: string[] }> | null {
   const start = raw.indexOf('{')
   const end = raw.lastIndexOf('}')
-  if (start < 0 || end <= start) return []
+  if (start < 0 || end <= start) return null
   let obj: { segments?: unknown }
   try {
     obj = JSON.parse(raw.slice(start, end + 1)) as typeof obj
   } catch {
-    return []
+    return null
   }
-  if (!Array.isArray(obj.segments)) return []
+  if (!Array.isArray(obj.segments)) return null
   const out: Array<{ index: number; fillers: string[] }> = []
   for (const s of obj.segments as Array<Record<string, unknown>>) {
-    if (typeof s.index !== 'number') continue
+    if (typeof s.index !== 'number' || !Number.isInteger(s.index) || s.index < 0) continue
     const fillers = Array.isArray(s.fillers)
       ? ((s.fillers as unknown[]).filter((f) => typeof f === 'string') as string[])
       : []
@@ -283,37 +289,41 @@ function parseFillerJudgement(raw: string): Array<{ index: number; fillers: stri
 async function chatFillerWords(subs: SubtitleSegment[], hint?: string): Promise<FillerResult | null> {
   const cfg = readConfig()
   if (!cfg) return null
-  const limited = subs.slice(0, FILLER_MAX_SEGMENTS)
-  const transcript = limited.map((s, i) => `[${i}] ${s.text}`).join('\n')
-  const prompt =
-    `You are a transcript cleaner for a vlog / podcast. In each line, identify filler words, ` +
-    `hesitations and verbal tics that carry no real meaning and can be deleted without breaking ` +
-    `the sentence (e.g. "嗯","啊","呃","那个","就是说","你知道","我觉得","um","uh","you know",` +
-    `"i mean","basically","actually"). CRITICAL: do NOT mark content words even if they resemble ` +
-    `fillers — "那个东西" means "that thing" and must be kept. Return ONLY a JSON object ` +
-    `{"segments":[{"index":0,"fillers":["嗯","那个"]},...]} where fillers are exact substrings of ` +
-    `the line. Lines with no filler get an empty array or can be omitted. ` +
-    (hint ? `User intent: ${hint}. ` : '') +
-    `Transcript (one line per segment, [index] prefix):\n${transcript}`
+  const judgedAll: Array<{ index: number; fillers: string[] }> = []
   try {
-    const res = await fetch(`${cfg.baseUrl}/chat/completions`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cfg.apiKey}` },
-      body: JSON.stringify({
-        model: cfg.model,
-        temperature: 0.2,
-        messages: [
-          { role: 'system', content: 'You return only valid JSON, no markdown, no commentary.' },
-          { role: 'user', content: prompt }
-        ]
+    for (let offset = 0; offset < subs.length; offset += FILLER_BATCH_SIZE) {
+      const batch = subs.slice(offset, offset + FILLER_BATCH_SIZE)
+      const transcript = batch.map((s, i) => `[${offset + i}] ${s.text}`).join('\n')
+      const prompt =
+        `You are a transcript cleaner for a vlog / podcast. In each line, identify filler words, ` +
+        `hesitations and verbal tics that carry no real meaning and can be deleted without breaking ` +
+        `the sentence (e.g. "嗯","啊","呃","那个","就是说","你知道","我觉得","um","uh","you know",` +
+        `"i mean","basically","actually"). CRITICAL: do NOT mark content words even if they resemble ` +
+        `fillers — "那个东西" means "that thing" and must be kept. Return ONLY a JSON object ` +
+        `{"segments":[{"index":0,"fillers":["嗯","那个"]},...]} where fillers are exact substrings of ` +
+        `the line. Lines with no filler get an empty array or can be omitted. ` +
+        (hint ? `User intent: ${hint}. ` : '') +
+        `Transcript (one line per segment, [index] prefix):\n${transcript}`
+      const res = await fetch(`${cfg.baseUrl}/chat/completions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cfg.apiKey}` },
+        body: JSON.stringify({
+          model: cfg.model,
+          temperature: 0.2,
+          messages: [
+            { role: 'system', content: 'You return only valid JSON, no markdown, no commentary.' },
+            { role: 'user', content: prompt }
+          ]
+        })
       })
-    })
-    if (!res.ok) return null
-    const data = (await res.json()) as { choices?: { message?: { content?: string } }[] }
-    const content = data?.choices?.[0]?.message?.content || ''
-    const judged = parseFillerJudgement(content)
-    if (judged.length === 0) return null
-    return applyLlmFillers(subs, judged)
+      if (!res.ok) return null
+      const data = (await res.json()) as { choices?: { message?: { content?: string } }[] }
+      const content = data?.choices?.[0]?.message?.content || ''
+      const judged = parseFillerJudgement(content)
+      if (!judged) return null
+      judgedAll.push(...judged)
+    }
+    return applyLlmFillers(subs, judgedAll)
   } catch {
     return null
   }
@@ -322,7 +332,7 @@ async function chatFillerWords(subs: SubtitleSegment[], hint?: string): Promise<
 export async function detectFillerWords(subs: SubtitleSegment[], hint?: string): Promise<FillerResult> {
   if (subs.length === 0) return { items: [], wordIds: [], source: 'rule' }
   const fromLlm = await chatFillerWords(subs, hint)
-  if (fromLlm && fromLlm.wordIds.length > 0) return fromLlm
+  if (fromLlm) return fromLlm
   return ruleBasedFillerWords(subs)
 }
 

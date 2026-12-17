@@ -159,6 +159,7 @@ export interface DraftZoom {
 
 export interface EditDraft {
   skill: EditSkill
+  source: 'llm' | 'heuristic'
   summary: string
   deletions: DraftDeletion[]
   chapters: Chapter[]
