@@ -42,7 +42,7 @@ function createWindow(): void {
     title: 'SantyStudio',
     backgroundColor: '#0b0d12',
     webPreferences: {
-      preload: join(__dirname, '../preload/index.js'),
+      preload: join(__dirname, '../preload/index.mjs'),
       sandbox: false,
       contextIsolation: true,
       nodeIntegration: false

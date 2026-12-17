@@ -1,6 +1,8 @@
 import { app, dialog } from 'electron'
-import { autoUpdater } from 'electron-updater'
+import electronUpdater from 'electron-updater'
 import { is } from '@electron-toolkit/utils'
+
+const { autoUpdater } = electronUpdater
 
 let checking = false
 
