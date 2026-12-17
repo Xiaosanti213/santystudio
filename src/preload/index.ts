@@ -2,6 +2,8 @@ import { contextBridge, ipcRenderer } from 'electron'
 import type {
   AppSettings,
   Chapter,
+  EditDraft,
+  EditSkill,
   ExportOptions,
   MediaField,
   MediaStatusEntry,
@@ -12,7 +14,9 @@ import type {
 import type { EncoderSource } from '../shared/recording-time'
 import type { GifOptions } from '../main/ffmpeg'
 import type { HotkeyRegistrationResult } from '../main/hotkeys'
+import type { MetricsSnapshot } from '../main/metrics'
 import type { HotkeyAction } from '../shared/hotkeys'
+import type { FillerResult } from '../shared/filler'
 
 export interface SourceInfo {
   id: string
@@ -29,6 +33,13 @@ const api = {
     ipcRenderer.send('record:chunk', sessionId, chunk),
   sendCameraChunk: (sessionId: string, chunk: ArrayBuffer): void =>
     ipcRenderer.send('record:cameraChunk', sessionId, chunk),
+  // Mic and system audio are recorded as independent MediaRecorder streams in
+  // the renderer (the screen capture is video-only) so the editor can mix them
+  // on separate tracks at export time.
+  sendMicChunk: (sessionId: string, chunk: ArrayBuffer): void =>
+    ipcRenderer.send('record:micChunk', sessionId, chunk),
+  sendSystemChunk: (sessionId: string, chunk: ArrayBuffer): void =>
+    ipcRenderer.send('record:systemChunk', sessionId, chunk),
   // Report the wall-clock instant a MediaRecorder began emitting frames (right
   // after rec.start()) so the main process can compute the startup offset that
   // re-anchors cursor/clicks/keys and aligns the camera PiP to the picture.
@@ -77,6 +88,10 @@ const api = {
     ipcRenderer.invoke('project:transcribe', id, language),
   generateChapters: (id: string, hint?: string): Promise<Chapter[]> =>
     ipcRenderer.invoke('project:chapters', id, hint),
+  generateEditDraft: (id: string, skill: EditSkill, hint?: string): Promise<EditDraft> =>
+    ipcRenderer.invoke('project:editDraft', id, skill, hint),
+  detectFillerWords: (id: string, hint?: string): Promise<FillerResult> =>
+    ipcRenderer.invoke('project:fillerWords', id, hint),
   exportVideo: (options: ExportOptions): Promise<boolean> =>
     ipcRenderer.invoke('project:export', options),
   exportGif: (options: ExportOptions, gifOptions: GifOptions): Promise<boolean> =>
@@ -101,11 +116,36 @@ const api = {
     ipcRenderer.on('record:hotkey', listener)
     return () => ipcRenderer.removeListener('record:hotkey', listener)
   },
+  // Long-recording disk guard: the main process watches free space on the
+  // recordings volume while a session is live and warns / auto-stops so a long
+  // take is never silently corrupted by a full disk.
+  onDiskWarn: (cb: (info: { freeBytes: number; warnBytes: number }) => void): (() => void) => {
+    const listener = (_e: unknown, info: { freeBytes: number; warnBytes: number }): void => cb(info)
+    ipcRenderer.on('record:diskWarn', listener)
+    return () => ipcRenderer.removeListener('record:diskWarn', listener)
+  },
+  onDiskCritical: (cb: (info: { freeBytes: number; criticalBytes: number }) => void): (() => void) => {
+    const listener = (_e: unknown, info: { freeBytes: number; criticalBytes: number }): void =>
+      cb(info)
+    ipcRenderer.on('record:diskCritical', listener)
+    return () => ipcRenderer.removeListener('record:diskCritical', listener)
+  },
+  getMetrics: (): Promise<MetricsSnapshot> => ipcRenderer.invoke('metrics:get'),
+  resetMetrics: (): Promise<MetricsSnapshot> => ipcRenderer.invoke('metrics:reset'),
   pickFile: (title: string): Promise<string | null> => ipcRenderer.invoke('settings:pickFile', title),
   saveVideoDialog: (): Promise<string | null> => ipcRenderer.invoke('dialog:saveVideo'),
   saveGifDialog: (): Promise<string | null> => ipcRenderer.invoke('dialog:saveGif'),
   openVideoDialog: (): Promise<string | null> => ipcRenderer.invoke('dialog:openVideo'),
   openAudioDialog: (): Promise<string | null> => ipcRenderer.invoke('dialog:openAudio'),
+  // First-run readiness probe + one-click permission actions (macOS). The
+  // renderer renders a "录制前检查" banner from checkAudioSetup's result.
+  checkAudioSetup: () => ipcRenderer.invoke('setup:checkAudio'),
+  askPermission: (kind: 'microphone' | 'camera' | 'screen') =>
+    ipcRenderer.invoke('setup:askPermission', kind),
+  openPermissionSettings: (kind: 'microphone' | 'camera' | 'screen') =>
+    ipcRenderer.invoke('setup:openPermissionSettings', kind),
+  installBlackHole: () => ipcRenderer.invoke('setup:installBlackHole'),
+  diskFree: () => ipcRenderer.invoke('setup:diskFree'),
   quit: (): void => ipcRenderer.send('app:quit')
 }
 

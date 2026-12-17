@@ -8,6 +8,7 @@ import { registerMediaScheme, setupMediaProtocol } from './protocol'
 import { configFromSettings, registerRecordHotkeys, unregisterRecordHotkeys } from './hotkeys'
 import { loadSettings } from './settings'
 import { finalizeActiveSessionsForQuit, hasActiveSession, recoverOrphanedSessions } from './recorder'
+import { recordAppLaunch } from './metrics'
 import { initAutoUpdater } from './updater'
 import type { HotkeyAction } from '../shared/hotkeys'
 
@@ -70,6 +71,7 @@ app.whenReady().then(() => {
     optimizer.watchWindowShortcuts(window)
   })
   ensureDataDirs()
+  recordAppLaunch()
   setupMediaProtocol()
   registerIpcHandlers()
   createWindow()

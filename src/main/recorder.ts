@@ -11,7 +11,8 @@ import {
 } from 'fs'
 import { join } from 'path'
 import ffmpegStatic from 'ffmpeg-static'
-import { projectsDir, recordingsDir } from './paths'
+import { freeBytesOn, projectsDir, recordingsDir } from './paths'
+import { mainWindow } from './index'
 import {
   applyTimelineOffset,
   computeStartupOffset,
@@ -25,7 +26,7 @@ import {
   stopMouseTracking
 } from './mouse-tracker'
 import { pauseKeyTracking, resumeKeyTracking, startKeyTracking, stopKeyTracking } from './key-tracker'
-import { probe, transcodeToMp4, type VideoInfo } from './ffmpeg'
+import { probe, transcodeToMp4, muxAudioTracks, type VideoInfo } from './ffmpeg'
 import { saveProject } from './store'
 import { normalizeProject } from '../shared/defaults'
 import type { KeyPressEvent, MousePoint, ProjectMeta, RecordOptions } from '../shared/types'
@@ -37,8 +38,12 @@ interface ActiveSession {
   dir: string
   webmPath: string
   cameraPath: string | null
+  micPath: string | null
+  systemPath: string | null
   stream: ReturnType<typeof createWriteStream>
   cameraStream: ReturnType<typeof createWriteStream> | null
+  micStream: ReturnType<typeof createWriteStream> | null
+  systemStream: ReturnType<typeof createWriteStream> | null
   startedAt: number
   options: RecordOptions
   paused: boolean
@@ -46,16 +51,20 @@ interface ActiveSession {
   // null until the renderer reports it (right after rec.start()). Used to
   // derive both the mouse/key startup offset and the camera's relative offset.
   videoStartTs: number | null
-  // Wall-clock instant the camera MediaRecorder produced its PTS=0 frame, or
-  // null until reported. Stored independently of screen so the camera/screen
-  // IPC reports can arrive in either order without losing the alignment.
+  // Wall-clock instant each other MediaRecorder produced its PTS=0 frame. Each
+  // is aligned to the screen by delaying its muxed stream forward, so a track
+  // that started a few frames late still lines up with the picture.
   cameraStartTs: number | null
+  micStartTs: number | null
+  systemStartTs: number | null
   // ms to subtract from every mouse/key `t` at finalize so the tracked timeline
   // is re-anchored to the screen video's PTS=0. 0 until the first report.
   videoOffset: number
-  // ms to rebasing the camera clip's PTS forward so its origin matches the
+  // ms to rebase each non-screen track's PTS forward so its origin matches the
   // screen clip's first frame. 0 until both encoders have reported.
   cameraOffset: number
+  micOffset: number
+  systemOffset: number
 }
 
 // Written to disk the moment a session starts so that a crash, kill or quit
@@ -81,6 +90,78 @@ export function hasActiveSession(): boolean {
   return active.size > 0
 }
 
+// --------------------------- long-recording disk guard ---------------------------
+// A screen recording at high resolution can write 5–15 MB/s. The single most
+// common silent failure on a long take is the disk filling up: the WebM stream
+// stops growing, ffmpeg's finalize then produces a truncated/unplayable file,
+// and the user loses the whole take. We poll free space on the recordings
+// volume while any session is live and:
+//   • warn once when it drops under WARN_BYTES (plenty of time to free space),
+//   • gracefully finalize every live session when it drops under CRITICAL_BYTES
+//     so the file is flushed and closed before it can become corrupt.
+// The guard only runs while recording and cleans its own timer up, so an idle
+// app does zero disk polling.
+const DISK_WARN_BYTES = 2 * 1024 * 1024 * 1024 // 2 GB
+const DISK_CRITICAL_BYTES = 512 * 1024 * 1024 // 512 MB
+const DISK_POLL_MS = 15_000
+
+let diskPollTimer: ReturnType<typeof setInterval> | null = null
+let diskWarnNotified = false
+
+function sendToRenderer(channel: string, payload: unknown): void {
+  try {
+    mainWindow?.webContents.send(channel, payload)
+  } catch {
+    /* window may be closing; never let a notification crash the recorder */
+  }
+}
+
+async function tickDiskGuard(): Promise<void> {
+  if (active.size === 0) {
+    stopDiskGuard()
+    return
+  }
+  const free = freeBytesOn(recordingsDir())
+  if (free == null) return
+  if (free < DISK_CRITICAL_BYTES) {
+    sendToRenderer('record:diskCritical', { freeBytes: free, criticalBytes: DISK_CRITICAL_BYTES })
+    // Finalize synchronously-ish so the file is closed before more writes land.
+    // This mirrors the quit path: each session is finalized independently, one
+    // failing transcode cannot strand the others.
+    stopDiskGuard()
+    await finalizeActiveSessionsForQuit()
+    return
+  }
+  if (free < DISK_WARN_BYTES) {
+    if (!diskWarnNotified) {
+      diskWarnNotified = true
+      sendToRenderer('record:diskWarn', { freeBytes: free, warnBytes: DISK_WARN_BYTES })
+    }
+  } else {
+    // Re-arm: user freed space (or deleted other files) — warn again if it
+    // drops back below the threshold later in the same take.
+    diskWarnNotified = false
+  }
+}
+
+function startDiskGuard(): void {
+  if (diskPollTimer) return
+  diskWarnNotified = false
+  diskPollTimer = setInterval(() => {
+    void tickDiskGuard()
+  }, DISK_POLL_MS)
+  // Check immediately so a session starting on an already-near-full disk warns
+  // within seconds, not after the first 15 s interval.
+  void tickDiskGuard()
+}
+
+function stopDiskGuard(): void {
+  if (diskPollTimer) {
+    clearInterval(diskPollTimer)
+    diskPollTimer = null
+  }
+}
+
 export function startSession(options: RecordOptions): { sessionId: string } {
   const id = randomUUID()
   const dir = join(recordingsDir(), id)
@@ -90,20 +171,37 @@ export function startSession(options: RecordOptions): { sessionId: string } {
   const cameraOn = !!options.camera
   const cameraPath = cameraOn ? join(dir, 'camera.webm') : null
   const cameraStream = cameraOn ? createWriteStream(cameraPath!) : null
+  // The screen capture is video-only; mic and system audio are recorded as
+  // independent WebM streams and muxed into the MP4 at finalize (two separate
+  // tracks) so the editor can adjust each one's volume independently.
+  const micOn = !!options.audio
+  const micPath = micOn ? join(dir, 'mic.webm') : null
+  const micStream = micOn ? createWriteStream(micPath!) : null
+  const systemOn = !!options.systemAudio
+  const systemPath = systemOn ? join(dir, 'system.webm') : null
+  const systemStream = systemOn ? createWriteStream(systemPath!) : null
   const session: ActiveSession = {
     id,
     dir,
     webmPath,
     cameraPath,
+    micPath,
+    systemPath,
     stream,
     cameraStream,
+    micStream,
+    systemStream,
     startedAt: Date.now(),
     options,
     paused: false,
     videoStartTs: null,
     cameraStartTs: null,
+    micStartTs: null,
+    systemStartTs: null,
     videoOffset: 0,
-    cameraOffset: 0
+    cameraOffset: 0,
+    micOffset: 0,
+    systemOffset: 0
   }
   writeSessionMarker(session)
   active.set(id, session)
@@ -111,6 +209,7 @@ export function startSession(options: RecordOptions): { sessionId: string } {
   // the startup-offset computation, so one `videoOffset` corrects both.
   if (options.mouseTracking) startMouseTracking(id, options.sourceBounds, session.startedAt)
   if (options.keyTracking) startKeyTracking(id, session.startedAt, options.keyPrivacyMode ?? 'shortcuts')
+  startDiskGuard()
   return { sessionId: id }
 }
 
@@ -140,18 +239,22 @@ export function reportEncoderStart(sessionId: string, source: EncoderSource, ts:
   if (source === 'screen') {
     s.videoStartTs = ts
     s.videoOffset = computeStartupOffset(s.startedAt, ts)
-  } else {
+  } else if (source === 'camera') {
     s.cameraStartTs = ts
+  } else if (source === 'mic') {
+    s.micStartTs = ts
+  } else if (source === 'system') {
+    s.systemStartTs = ts
   }
-  // Both encoder origins must be known before the camera can be aligned to the
-  // screen; either report may arrive first, so recompute whenever the set
-  // becomes complete.
-  if (s.videoStartTs !== null && s.cameraStartTs !== null) {
-    // Gap between the two encoders' PTS=0 (both sampled in the renderer
-    // back-to-back on the same wall clock); clamp at 0 — the screen is always
-    // the timeline anchor and a negative gap would mean the camera started
-    // first, which we cannot represent by delaying it.
-    s.cameraOffset = Math.max(0, s.cameraStartTs - s.videoStartTs)
+  // The screen is the timeline anchor; every other track is delayed forward by
+  // its encoder-start gap so its PTS=0 lines up with the screen's first frame.
+  // Either report may arrive first, so recompute each offset whenever the
+  // screen anchor is known. Clamp at 0 — a negative gap would mean the track
+  // started first, which we cannot represent by delaying it.
+  if (s.videoStartTs !== null) {
+    if (s.cameraStartTs !== null) s.cameraOffset = Math.max(0, s.cameraStartTs - s.videoStartTs)
+    if (s.micStartTs !== null) s.micOffset = Math.max(0, s.micStartTs - s.videoStartTs)
+    if (s.systemStartTs !== null) s.systemOffset = Math.max(0, s.systemStartTs - s.videoStartTs)
   }
   writeSessionMarker(s)
 }
@@ -166,6 +269,18 @@ export function appendCameraChunk(sessionId: string, chunk: ArrayBuffer): void {
   const s = active.get(sessionId)
   if (!s || !s.cameraStream) return
   s.cameraStream.write(Buffer.from(chunk))
+}
+
+export function appendMicChunk(sessionId: string, chunk: ArrayBuffer): void {
+  const s = active.get(sessionId)
+  if (!s || !s.micStream) return
+  s.micStream.write(Buffer.from(chunk))
+}
+
+export function appendSystemChunk(sessionId: string, chunk: ArrayBuffer): void {
+  const s = active.get(sessionId)
+  if (!s || !s.systemStream) return
+  s.systemStream.write(Buffer.from(chunk))
 }
 
 export function pauseSession(sessionId: string): boolean {
@@ -214,21 +329,49 @@ function rebaseCameraPts(src: string, dst: string, offsetMs: number): Promise<bo
   })
 }
 
-/** Transcode screen (and camera) WebM to MP4 and probe the resulting main video. */
-async function finalizeFiles(
-  dir: string,
-  webmPath: string,
-  cameraPath: string | null,
-  crop: RecordOptions['crop'],
+/**
+ * Transcode the screen WebM (video-only) to MP4, then mux the independently
+ * recorded mic / system audio tracks into it (mic = track 0, system = track 1),
+ * each delayed by its encoder-start offset so it lines up with the picture.
+ * Finally probe the result and transcode the camera PiP.
+ */
+async function finalizeFiles(args: {
+  dir: string
+  webmPath: string
+  cameraPath: string | null
+  crop: RecordOptions['crop']
   cameraOffset: number
-): Promise<{ videoPath: string; info: VideoInfo; cameraMp4?: string }> {
-  const mp4Path = join(dir, 'capture.mp4')
+  micPath: string | null
+  systemPath: string | null
+  micOffset: number
+  systemOffset: number
+}): Promise<{ videoPath: string; info: VideoInfo; cameraMp4?: string; hasMicTrack: boolean; hasSystemTrack: boolean }> {
+  const { dir, webmPath, cameraPath, crop, cameraOffset, micPath, systemPath, micOffset, systemOffset } = args
+  const rawMp4 = join(dir, 'capture-raw.mp4')
+  const finalMp4 = join(dir, 'capture.mp4')
   try {
-    if (existsSync(webmPath)) await transcodeToMp4(webmPath, mp4Path, crop)
+    if (existsSync(webmPath)) await transcodeToMp4(webmPath, rawMp4, crop)
   } catch {
     /* keep webm if transcode fails */
   }
-  const videoPath = existsSync(mp4Path) ? mp4Path : webmPath
+  let videoPath = existsSync(rawMp4) ? rawMp4 : webmPath
+  const hasMicTrack = !!micPath && existsSync(micPath)
+  const hasSystemTrack = !!systemPath && existsSync(systemPath)
+  if (hasMicTrack || hasSystemTrack) {
+    try {
+      await muxAudioTracks({
+        videoPath,
+        output: finalMp4,
+        micPath: micPath ?? undefined,
+        systemPath: systemPath ?? undefined,
+        micDelayMs: micOffset,
+        systemDelayMs: systemOffset
+      })
+      if (existsSync(finalMp4)) videoPath = finalMp4
+    } catch {
+      /* mux failure → fall back to the video-only file */
+    }
+  }
   const info = await probe(videoPath)
   let cameraMp4: string | undefined
   if (cameraPath && existsSync(cameraPath)) {
@@ -246,7 +389,7 @@ async function finalizeFiles(
       cameraMp4 = cameraPath
     }
   }
-  return { videoPath, info, cameraMp4 }
+  return { videoPath, info, cameraMp4, hasMicTrack, hasSystemTrack }
 }
 
 /** Write mouse/keys sidecars, build the project meta and persist it. */
@@ -260,8 +403,10 @@ function persistSessionMeta(args: {
   videoPath: string
   info: VideoInfo
   cameraMp4?: string
+  hasMicTrack: boolean
+  hasSystemTrack: boolean
 }): ProjectMeta {
-  const { id, dir, startedAt, options, mouse, keys, videoPath, info, cameraMp4 } = args
+  const { id, dir, startedAt, options, mouse, keys, videoPath, info, cameraMp4, hasMicTrack, hasSystemTrack } = args
   const mousePath = join(dir, 'mouse.json')
   writeFileSync(mousePath, JSON.stringify(mouse), 'utf8')
   const keyPath = join(dir, 'keys.json')
@@ -294,7 +439,9 @@ function persistSessionMeta(args: {
     cursorEffects: true,
     customCursor: options.customCursor,
     showKeypresses: true,
-    hardwareEncode: true
+    hardwareEncode: true,
+    hasMicTrack,
+    hasSystemTrack
   })
   saveProject(meta)
   // Mark the session as finalized so startup recovery does not reprocess it.
@@ -332,13 +479,19 @@ async function finalizeActiveSession(s: ActiveSession): Promise<ProjectMeta> {
   )
   await new Promise<void>((resolve) => s.stream.end(resolve))
   if (s.cameraStream) await new Promise<void>((resolve) => s.cameraStream!.end(resolve))
-  const { videoPath, info, cameraMp4 } = await finalizeFiles(
-    s.dir,
-    s.webmPath,
-    s.cameraPath,
-    s.options.crop,
-    s.cameraOffset
-  )
+  if (s.micStream) await new Promise<void>((resolve) => s.micStream!.end(resolve))
+  if (s.systemStream) await new Promise<void>((resolve) => s.systemStream!.end(resolve))
+  const { videoPath, info, cameraMp4, hasMicTrack, hasSystemTrack } = await finalizeFiles({
+    dir: s.dir,
+    webmPath: s.webmPath,
+    cameraPath: s.cameraPath,
+    crop: s.options.crop,
+    cameraOffset: s.cameraOffset,
+    micPath: s.micPath,
+    systemPath: s.systemPath,
+    micOffset: s.micOffset,
+    systemOffset: s.systemOffset
+  })
   return persistSessionMeta({
     id: s.id,
     dir: s.dir,
@@ -348,7 +501,9 @@ async function finalizeActiveSession(s: ActiveSession): Promise<ProjectMeta> {
     keys,
     videoPath,
     info,
-    cameraMp4
+    cameraMp4,
+    hasMicTrack,
+    hasSystemTrack
   })
 }
 
@@ -411,6 +566,8 @@ export async function recoverOrphanedSessions(): Promise<void> {
     }
     const webmPath = join(dir, 'capture.webm')
     const cameraPath = persisted.options.camera ? join(dir, 'camera.webm') : null
+    const micPath = persisted.options.audio ? join(dir, 'mic.webm') : null
+    const systemPath = persisted.options.systemAudio ? join(dir, 'system.webm') : null
     if (!existsSync(webmPath)) {
       rmSync(markerPath, { force: true })
       continue
@@ -429,13 +586,17 @@ export async function recoverOrphanedSessions(): Promise<void> {
         tryReadSidecar<KeyPressEvent[]>(join(dir, 'keys.json'), []),
         videoOffset
       )
-      const { videoPath, info, cameraMp4 } = await finalizeFiles(
+      const { videoPath, info, cameraMp4, hasMicTrack, hasSystemTrack } = await finalizeFiles({
         dir,
         webmPath,
         cameraPath,
-        persisted.options.crop,
-        cameraOffset
-      )
+        crop: persisted.options.crop,
+        cameraOffset,
+        micPath,
+        systemPath,
+        micOffset: 0,
+        systemOffset: 0
+      })
       persistSessionMeta({
         id: dirName,
         dir,
@@ -445,7 +606,9 @@ export async function recoverOrphanedSessions(): Promise<void> {
         keys,
         videoPath,
         info,
-        cameraMp4
+        cameraMp4,
+        hasMicTrack,
+        hasSystemTrack
       })
     } catch {
       // Never let a single broken orphan block startup; clear the marker so we
@@ -463,6 +626,8 @@ export function cancelSession(sessionId: string): void {
   if (s.options.keyTracking) stopKeyTracking(sessionId)
   s.stream.destroy()
   s.cameraStream?.destroy()
+  s.micStream?.destroy()
+  s.systemStream?.destroy()
   // Remove the marker so recoverOrphanedSessions does not resurrect a session
   // the user explicitly cancelled.
   rmSync(join(s.dir, 'session.json'), { force: true })

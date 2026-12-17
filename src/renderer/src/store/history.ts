@@ -1,6 +1,6 @@
 import { create } from 'zustand'
 import { useStore } from './useStore'
-import type { Annotation, MaskRegion, ManualCut, ProjectMeta, ZoomKeyframe } from '../../../shared/types'
+import type { Annotation, Chapter, Highlight, MaskRegion, ManualCut, ProjectMeta, ZoomKeyframe } from '../../../shared/types'
 
 interface Snapshot {
   removedSubs: string[]
@@ -8,9 +8,14 @@ interface Snapshot {
   annotations: Annotation[] | undefined
   zoomKeyframes: ZoomKeyframe[] | undefined
   manualCuts: ManualCut[] | undefined
+  chapters: Chapter[]
+  highlights: Highlight[] | undefined
 }
 
-type EditPatch = Pick<ProjectMeta, 'removedSubs' | 'masks' | 'annotations' | 'zoomKeyframes' | 'manualCuts'>
+type EditPatch = Pick<
+  ProjectMeta,
+  'removedSubs' | 'masks' | 'annotations' | 'zoomKeyframes' | 'manualCuts' | 'chapters' | 'highlights'
+>
 
 function snap(p: ProjectMeta): Snapshot {
   return {
@@ -18,7 +23,9 @@ function snap(p: ProjectMeta): Snapshot {
     masks: p.masks.map((m) => ({ ...m })),
     annotations: p.annotations?.map((a) => ({ ...a })),
     zoomKeyframes: p.zoomKeyframes?.map((k) => ({ ...k })),
-    manualCuts: p.manualCuts?.map((c) => ({ ...c }))
+    manualCuts: p.manualCuts?.map((c) => ({ ...c })),
+    chapters: p.chapters?.map((c) => ({ ...c })) ?? [],
+    highlights: p.highlights?.map((h) => ({ ...h }))
   }
 }
 

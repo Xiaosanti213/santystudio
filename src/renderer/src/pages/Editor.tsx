@@ -14,6 +14,8 @@ import {
 } from '../../../shared/defaults'
 import { buildZoomKeyframes, sampleZoomAt } from '../../../shared/zoom'
 import { transitionedDuration } from '../../../shared/transitions'
+import { EDIT_SKILLS } from '../../../shared/edit-skills'
+import { allDraftIds, draftStats, draftToPatch } from '../lib/draft'
 import type {
   Annotation,
   AnnotationType,
@@ -21,6 +23,8 @@ import type {
   BeautyConfig,
   BackgroundConfig,
   CameraConfig,
+  EditDraft,
+  EditSkill,
   ExportOptions,
   MaskRegion,
   MaskType,
@@ -46,6 +50,13 @@ export default function Editor(): JSX.Element {
   const [exporting, setExporting] = useState(false)
   const [progress, setProgress] = useState(0)
   const [whisper, setWhisper] = useState<{ bin: boolean; model: boolean; ready: boolean } | null>(null)
+  const [llmCfg, setLlmCfg] = useState<{ configured: boolean; model: string } | null>(null)
+  const [editSkill, setEditSkill] = useState<EditSkill>('tutorial')
+  const [editHint, setEditHint] = useState('')
+  const [drafting, setDrafting] = useState(false)
+  const [draft, setDraft] = useState<EditDraft | null>(null)
+  const [draftEnabled, setDraftEnabled] = useState<Set<string>>(new Set())
+  const [detectingFiller, setDetectingFiller] = useState(false)
 
   const [autoZoom, setAutoZoom] = useState(project?.autoZoom ?? true)
   const [cursorEffects, setCursorEffects] = useState(project?.cursorEffects ?? true)
@@ -96,6 +107,7 @@ export default function Editor(): JSX.Element {
 
   useEffect(() => {
     window.api.whisperStatus().then(setWhisper).catch(() => {})
+    window.api.llmStatus().then(setLlmCfg).catch(() => {})
     const off = window.api.onExportProgress((p) => setProgress(p))
     return off
   }, [])
@@ -261,6 +273,77 @@ export default function Editor(): JSX.Element {
       toast.error('章节生成失败：' + String(e))
     } finally {
       setGeneratingChapters(false)
+    }
+  }
+
+  const runDraft = async (): Promise<void> => {
+    if (!project) return
+    setDrafting(true)
+    try {
+      const d = await window.api.generateEditDraft(project.id, editSkill, editHint || undefined)
+      setDraft(d)
+      const enabled = new Set(allDraftIds(d))
+      setDraftEnabled(enabled)
+      const st = draftStats(d, enabled)
+      if (st.deletionCount === 0 && st.chapterCount === 0 && st.highlightCount === 0 && st.zoomCount === 0) {
+        toast.info('AI 暂未生成可应用的剪辑建议')
+      } else {
+        toast.info(
+          `AI 方案就绪：剪掉 ${st.deletionCount} 段 · ${st.chapterCount} 章节 · ${st.highlightCount} 高光 · ${st.zoomCount} 缩放`
+        )
+      }
+    } catch (e) {
+      toast.error('生成剪辑方案失败：' + String(e))
+    } finally {
+      setDrafting(false)
+    }
+  }
+
+  const toggleDraftId = (id: string): void => {
+    setDraftEnabled((prev) => {
+      const next = new Set(prev)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+  }
+
+  const applyDraft = (): void => {
+    const p = useStore.getState().project
+    if (!draft || !p) return
+    const patch = draftToPatch(draft, draftEnabled, p, p.mouse)
+    useHistory.getState().commit(patch)
+    const st = draftStats(draft, draftEnabled)
+    toast.success(`已应用剪辑方案（剪掉 ${st.deletionCount} 段约 ${st.removedSeconds.toFixed(1)} 秒），可撤销`)
+    setDraft(null)
+    setDraftEnabled(new Set())
+  }
+
+  const runFiller = async (): Promise<void> => {
+    if (!project) return
+    setDetectingFiller(true)
+    try {
+      const res = await window.api.detectFillerWords(project.id)
+      if (res.wordIds.length === 0) {
+        toast.info('未检测到可删除的语气词')
+        return
+      }
+      const p = useStore.getState().project
+      if (!p) return
+      const before = p.removedSubs.length
+      const merged = Array.from(new Set([...p.removedSubs, ...res.wordIds]))
+      const added = merged.length - before
+      if (added <= 0) {
+        toast.info('检测到的语气词都已标记删除')
+        return
+      }
+      useHistory.getState().commit({ removedSubs: merged })
+      const src = res.source === 'llm' ? `AI 语义识别（${llmCfg?.model ?? 'LLM'}）` : '内置词库规则匹配'
+      toast.success(`已标记删除 ${added} 个语气词（${src}），可撤销`)
+    } catch (e) {
+      toast.error('检测语气词失败：' + String(e))
+    } finally {
+      setDetectingFiller(false)
     }
   }
 
@@ -837,6 +920,79 @@ export default function Editor(): JSX.Element {
             <button className="btn" style={{ width: '100%', marginTop: 6 }} onClick={removeSilence} disabled={project.subtitles.length === 0}>
               去除静音片段
             </button>
+          </div>
+
+          <div className="panel-section">
+            <h4>AI 去语气词</h4>
+            <p style={{ color: 'var(--muted)', fontSize: 11, marginBottom: 8 }}>
+              {llmCfg?.configured
+                ? `已配置 ${llmCfg.model}，AI 语义判断逐词删除，避免误删实词（如「那个东西」）。`
+                : '未配置 LLM，使用内置词库规则匹配；可能误删「那个」「就是」等可作实词的词，建议在 设置 中配置 API Key 以获得语义判断。'}
+            </p>
+            <button className="btn" style={{ width: '100%' }} onClick={runFiller} disabled={detectingFiller || project.subtitles.length === 0}>
+              {detectingFiller ? '检测中…' : '一键去除语气词 / 口头禅'}
+            </button>
+          </div>
+
+          <div className="panel-section">
+            <h4>AI 一键剪辑</h4>
+            <p style={{ color: 'var(--muted)', fontSize: 11, marginBottom: 8 }}>
+              按内容类型生成剪辑方案：删减冗余、划分章节、标记高光与画面缩放。生成后可逐条确认，应用后可撤销。
+            </p>
+            <label style={{ display: 'block', fontSize: 11, color: 'var(--muted)', marginBottom: 4 }}>内容类型</label>
+            <select
+              value={editSkill}
+              onChange={(e) => setEditSkill(e.target.value as EditSkill)}
+              style={{ width: '100%', marginBottom: 8, background: 'var(--bg-3)', color: 'var(--text)', border: '1px solid var(--border)', borderRadius: 6, padding: '4px 8px' }}
+            >
+              {EDIT_SKILLS.map((s) => (
+                <option key={s.id} value={s.id}>{s.label} — {s.description}</option>
+              ))}
+            </select>
+            <input
+              type="text"
+              placeholder="（可选）剪辑偏好，如：节奏紧凑、保留产品演示"
+              value={editHint}
+              onChange={(e) => setEditHint(e.target.value)}
+              style={{ width: '100%', marginBottom: 8, background: 'var(--bg-3)', color: 'var(--text)', border: '1px solid var(--border)', borderRadius: 6, padding: '4px 8px' }}
+            />
+            <button className="btn" style={{ width: '100%' }} onClick={runDraft} disabled={drafting || project.subtitles.length === 0}>
+              {drafting ? '生成中…' : 'AI 生成剪辑方案'}
+            </button>
+
+            {draft && (
+              <div style={{ marginTop: 10, border: '1px solid var(--border)', borderRadius: 6, padding: 8, background: 'var(--bg-3)' }}>
+                {draft.summary && <p style={{ fontSize: 11, color: 'var(--muted)', margin: '0 0 6px' }}>{draft.summary}</p>}
+                {(() => {
+                  const st = draftStats(draft, draftEnabled)
+                  return (
+                    <div style={{ fontSize: 11, color: 'var(--muted)', marginBottom: 6 }}>
+                      已选：剪掉 {st.deletionCount} 段约 {st.removedSeconds.toFixed(1)} 秒 · {st.chapterCount} 章节 · {st.highlightCount} 高光 · {st.zoomCount} 缩放
+                    </div>
+                  )
+                })()}
+                {draft.deletions.length > 0 && (
+                  <div style={{ marginBottom: 6 }}>
+                    <div style={{ fontSize: 11, fontWeight: 600, marginBottom: 4 }}>删减建议（可取消勾选）</div>
+                    <div className="subtitle-list" style={{ maxHeight: 160 }}>
+                      {draft.deletions.map((d) => (
+                        <label key={d.id} className="subtitle-item" style={{ cursor: 'pointer', display: 'flex', alignItems: 'center' }}>
+                          <input type="checkbox" checked={draftEnabled.has(d.id)} onChange={() => toggleDraftId(d.id)} style={{ marginRight: 6 }} />
+                          <span className="time">{fmtTime(d.start)}–{fmtTime(d.end)}</span>
+                          <span style={{ flex: 1, fontSize: 11 }}>{d.reason || `${(d.end - d.start).toFixed(1)}s`}</span>
+                        </label>
+                      ))}
+                    </div>
+                  </div>
+                )}
+                <button className="btn" style={{ width: '100%', marginTop: 6 }} onClick={applyDraft} disabled={draftEnabled.size === 0}>
+                  应用到时间线
+                </button>
+                <button className="btn ghost" style={{ width: '100%', marginTop: 4 }} onClick={() => { setDraft(null); setDraftEnabled(new Set()) }}>
+                  取消
+                </button>
+              </div>
+            )}
           </div>
 
           <div className="panel-section">

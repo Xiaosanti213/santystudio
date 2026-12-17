@@ -123,6 +123,49 @@ export interface Chapter {
   title: string
 }
 
+export interface Highlight {
+  id: string
+  start: number
+  end: number
+  label: string
+}
+
+export type EditSkill = 'tutorial' | 'product' | 'course' | 'short'
+
+export interface DraftDeletion {
+  id: string
+  start: number
+  end: number
+  reason: string
+  subIds: string[]
+}
+
+export interface DraftHighlight {
+  id: string
+  start: number
+  end: number
+  label: string
+  reason: string
+}
+
+export interface DraftZoom {
+  id: string
+  t: number
+  zoom: number
+  cx?: number
+  cy?: number
+  reason: string
+}
+
+export interface EditDraft {
+  skill: EditSkill
+  summary: string
+  deletions: DraftDeletion[]
+  chapters: Chapter[]
+  highlights: DraftHighlight[]
+  zooms: DraftZoom[]
+}
+
 export interface SubtitleStyle {
   fontSize: number
   fontFamily: string
@@ -154,6 +197,7 @@ export interface ProjectMeta {
   masks: MaskRegion[]
   annotations?: Annotation[]
   chapters: Chapter[]
+  highlights?: Highlight[]
   sourceBounds?: SourceBounds
   camera: CameraConfig
   background: BackgroundConfig
@@ -173,6 +217,9 @@ export interface ProjectMeta {
   musicVolume?: number
   musicDucking?: boolean
   voiceVolume?: number
+  systemVolume?: number
+  hasSystemTrack?: boolean
+  hasMicTrack?: boolean
   fadeIn?: number
   fadeOut?: number
   transitionDuration?: number
@@ -218,6 +265,7 @@ export interface ExportOptions {
   musicVolume?: number
   musicDucking?: boolean
   voiceVolume?: number
+  systemVolume?: number
   fadeIn?: number
   fadeOut?: number
   transitionDuration?: number

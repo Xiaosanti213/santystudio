@@ -93,6 +93,35 @@ npm start
 
 ---
 
+## ⚙️ 环境一键准备（推荐）
+
+录制前需要 whisper 可执行文件、ggml 模型，macOS 录系统声音还需 BlackHole。项目提供零依赖脚本一键准备（无需先 `npm install`）：
+
+```bash
+npm run setup
+# 等价于 node scripts/setup.mjs
+```
+
+脚本会自动完成：
+
+- **下载模型**：把 `ggml-base.bin` 下载到应用的 `models/` 目录（`huggingface.co` 失败时自动回退 `hf-mirror.com`，国内网络无需手动换源）。
+- **配置 whisper 二进制**：macOS 上检测到 Homebrew 会自动 `brew install whisper-cpp`，并把**绝对路径**写入 `settings.json`（避免从 Finder 启动时 GUI 应用 PATH 找不到 `/opt/homebrew/bin`）。
+- **BlackHole 引导**：检测是否已安装，未装时给出 `brew install blackhole-2ch` 命令与「音频 MIDI 设置」配置步骤；加 `--install-blackhole` 可自动安装。
+- **图标检测**：确认 `build/icon.icns` / `build/icon.ico` 存在（仓库已内置白底纸飞机图标，缺失不影响功能仅美观）；可用 `node scripts/build-icon.mjs` 重新生成。
+
+脚本**幂等**，可反复运行；已就绪的依赖会跳过。常用选项：
+
+```bash
+npm run setup -- --model small              # 指定模型（tiny/base/small/medium/large-v3）
+npm run setup -- --install-blackhole        # 自动装 BlackHole
+npm run setup -- --model-mirror https://hf-mirror.com   # 手动指定镜像
+npm run setup -- --app-name santystudio     # dev 模式（npm run dev）的目录名是小写
+```
+
+> 打包后应用的 userData 目录名为 `SantyStudio`，`npm run dev` 时是小写 `santystudio`；脚本会检测两个目录并同步模型与配置，两边都能用。
+
+---
+
 ## 📦 打包分发
 
 打包配置见 [`electron-builder.yml`](./electron-builder.yml)。
@@ -109,9 +138,12 @@ npm run dist:mac:universal
 
 产物位于 `release/` 目录，例如 `release/SantyStudio-0.1.0-arm64.dmg`。
 
-> ⚠️ **建议自行提供应用图标**：`electron-builder.yml` 引用了 `build/icon.icns`（mac）和 `build/icon.ico`（win），但当前 `build/` 目录只有 `entitlements.mac.plist`。图标缺失**不会导致打包失败**，electron-builder 会回退到默认 Electron 图标并打印一条 `default Electron icon is used` 警告；为成品美观建议自行准备：
-> - `build/icon.icns`：macOS 图标（建议 1024×1024 源图生成）。
-> - `build/icon.ico`：Windows 图标（建议包含 256×256）。
+> **应用图标**：仓库已在 `build/` 内置白底纸飞机图标（`icon.icns` / `icon.ico` / `icon.png`），`electron-builder.yml` 会自动引用，打包直接使用，无需手动准备。
+> 如需重新生成或更换自定义图案，运行零依赖脚本（仅用 Node 内置模块，无需网络、无需 ImageMagick / iconutil）：
+> ```bash
+> node scripts/build-icon.mjs
+> ```
+> 图案与颜色在 `scripts/build-icon.mjs` 顶部的几何定义里修改后重跑即可；图标缺失**不会导致打包失败**，electron-builder 会回退到默认 Electron 图标并打印一条 `default Electron icon is used` 警告。
 
 ### macOS 权限与签名
 
@@ -256,6 +288,8 @@ export SANTY_LLM_MODEL=gpt-4o-mini                    # 可选
 | --- | --- |
 | `npm run dev` | 启动开发模式（热更新） |
 | `npm run build` | 编译三端到 `out/` |
+| `npm run setup` | 一键准备运行环境（下载模型、配置 whisper、引导 BlackHole、检测图标） |
+| `node scripts/build-icon.mjs` | 生成应用图标（白底纸飞机，零依赖，输出到 `build/`） |
 | `npm run preview` / `npm start` | 预览构建产物 |
 | `npm run typecheck` | Node + Web 端类型检查 |
 | `npm run test` | 运行单元测试 |
@@ -319,7 +353,7 @@ A：首次录制需在「系统设置 → 隐私与安全性」中授予「屏�
 A：原生模块需匹配当前 Electron 的 ABI，执行 `npx electron-rebuild` 后重试。
 
 **Q：打包提示 `default Electron icon is used`？**
-A：这只是警告，不会导致打包失败。缺少 `build/icon.icns`（mac）/ `build/icon.ico`（win）时 electron-builder 会使用默认图标，补充对应图标文件即可消除。
+A：这只是警告，不会导致打包失败。仓库已在 `build/` 内置图标；若文件缺失，运行 `node scripts/build-icon.mjs` 重新生成白底纸飞机图标（零依赖），或将自定义 `icon.icns`（mac）/ `icon.ico`（win）放到 `build/` 即可消除。
 
 **Q：Windows 打包报 `Cannot create symbolic link : 客户端没有所需的特权`？**
 A：这是 electron-builder 下载的 `winCodeSign` 缓存解压失败（其内含 macOS dylib 符号链接，普通 Windows 权限无法创建）。`npm run dist:win` 已内置 `scripts/prepare-builder-cache.cjs` 自动修复，通常无需处理；若仍失败，以管理员身份运行终端或开启 Windows「开发者模式」后，删除 `%LOCALAPPDATA%\electron-builder\Cache\winCodeSign` 重新打包即可。

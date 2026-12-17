@@ -10,6 +10,7 @@ import {
   hitTransition,
   mapTimes,
   dissolveOffsets,
+  crossfadeWeights,
   DEFAULT_TRANSITION_DURATION
 } from '../src/shared/transitions.ts'
 import type { Clip } from '../src/shared/types.ts'
@@ -226,4 +227,48 @@ test('normalizeProject default matches transitionedDuration identity for an uned
   const n = normalizeProject({ duration: 12 } as never)
   assert.equal(n.transitionDuration, 0)
   assert.equal(transitionedDuration([], 0), 0)
+})
+
+// crossfadeWeights is the single source of truth for the dissolve mix in BOTH
+// pipelines: the export's xfade=transition=fade (video) and acrossfade=c1=tri:
+// c2=tri (audio), and the preview's buffer blend + voice gains. Locking it here
+// guards the WYSIWYG contract — a future change that compounds two alpha layers
+// or ducks the outgoing to silence (out+inc < 1 at mid-dissolve) would fail.
+
+test('crossfadeWeights is constant-power: out + inc always equals 1', () => {
+  for (const p of [0, 0.1, 0.25, 0.5, 0.75, 0.9, 1]) {
+    const w = crossfadeWeights(p)
+    assert.ok(approx(w.out + w.inc, 1), `progress ${p}: out+inc = ${w.out + w.inc}`)
+  }
+})
+
+test('crossfadeWeights endpoints and midpoint match a linear (tri) fade', () => {
+  assert.deepEqual(crossfadeWeights(0), { out: 1, inc: 0 })
+  assert.deepEqual(crossfadeWeights(1), { out: 0, inc: 1 })
+  assert.deepEqual(crossfadeWeights(0.5), { out: 0.5, inc: 0.5 })
+})
+
+test('crossfadeWeights clamps out-of-range and non-finite progress to [0,1]', () => {
+  assert.deepEqual(crossfadeWeights(-0.5), { out: 1, inc: 0 })
+  assert.deepEqual(crossfadeWeights(1.5), { out: 0, inc: 1 })
+  assert.deepEqual(crossfadeWeights(NaN), { out: 1, inc: 0 })
+  assert.deepEqual(crossfadeWeights(Infinity), { out: 0, inc: 1 })
+})
+
+test('crossfadeWeights stays constant-power across a real dissolve window', () => {
+  // Sample the actual transitioned-axis hit and feed its progress through the
+  // shared weights — this is exactly what the preview does (Preview.tsx) and
+  // mirrors the implicit linear mix of ffmpeg xfade/acrossfade. The sum must
+  // never dip below 1, otherwise the mid-dissolve frame would be darker / quieter
+  // than either source (the classic "preview looked fine, export dipped" bug).
+  const cs = clips3()
+  const D = 1
+  const seam0Start = 4
+  for (let i = 0; i <= 10; i++) {
+    const T = seam0Start + (D * i) / 10
+    const h = hitTransition(T, cs, D)
+    assert.ok(h, `expected a hit at T=${T}`)
+    const w = crossfadeWeights(h!.progress)
+    assert.ok(approx(w.out + w.inc, 1), `T=${T} progress=${h!.progress} sum=${w.out + w.inc}`)
+  }
 })

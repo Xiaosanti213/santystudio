@@ -30,7 +30,7 @@ import {
   arrowPolygon
 } from '../../../shared/annotations'
 import { keepClipAtSource, nextKeepStartAfter, clipSourceEnd, sourceToEditedTime } from '../lib/clips'
-import { clampTransitionDuration, baseToTransitioned, hitTransition } from '../../../shared/transitions'
+import { clampTransitionDuration, baseToTransitioned, hitTransition, crossfadeWeights } from '../../../shared/transitions'
 
 interface Props {
   src: string
@@ -151,6 +151,8 @@ export default function Preview(props: Props): JSX.Element {
   const analyserRef = useRef<AnalyserNode | null>(null)
   const meterBufRef = useRef<Float32Array<ArrayBuffer> | null>(null)
   const graphReadyRef = useRef(false)
+  const incomingGainRef = useRef<GainNode | null>(null)
+  const dissolveBufRef = useRef<HTMLCanvasElement | null>(null)
   const stateRef = useRef<DrawState>({
     currentTime: props.currentTime,
     mouse: props.mouse,
@@ -393,6 +395,21 @@ export default function Preview(props: Props): JSX.Element {
       const voiceSrc = ctx.createMediaElementSource(v)
       voiceSrc.connect(gain)
       gain.connect(analyser)
+      // Route the secondary decoder into the same analyser so a dissolve is a
+      // true acrossfade: main's gain falls as this one rises, and their sum is
+      // what the music sidechain meters — exactly the post-acrossfade mix the
+      // export's ducking key sees (ffmpeg.ts). Silent (gain 0) outside dissolves.
+      const incoming = ctx.createGain()
+      incoming.gain.value = 0
+      const v2 = main2Ref.current
+      if (v2) {
+        const incSrc = ctx.createMediaElementSource(v2)
+        incSrc.connect(incoming)
+        incoming.connect(analyser)
+        v2.muted = false
+        v2.volume = 1
+      }
+      incomingGainRef.current = incoming
       analyser.connect(ctx.destination)
       // The element's own volume still multiplies the signal fed into the graph,
       // so neutralise it here — the gain node above is the single voice control.
@@ -519,7 +536,10 @@ export default function Preview(props: Props): JSX.Element {
       const transDur = clampTransitionDuration(p.clips, p.transitionDuration)
       const transT = baseToTransitioned(editedT, p.clips, transDur)
       const dissolve = hitTransition(transT, p.clips, transDur)
-      const dissolveFade = dissolve ? 1 - dissolve.progress : 1
+      // Single crossfade envelope (shared with ffmpeg xfade/acrossfade): the
+      // from-clip weight `out` and to-clip weight `inc` always sum to 1.
+      const cfw = dissolve ? crossfadeWeights(dissolve.progress) : { out: 1, inc: 0 }
+      const dissolveFade = cfw.out
 
       // Fade envelope on the transitioned (post-cut, post-dissolve) timeline,
       // matching the export where fade/afade run after xfade against
@@ -549,13 +569,27 @@ export default function Preview(props: Props): JSX.Element {
 
       // Voice volume + fade envelope drives the gain node when the Web Audio
       // graph is up, otherwise the element's master volume. During a dissolve
-      // the outgoing clip's audio fades out in lockstep with its picture; the
-      // export does a true acrossfade, here we approximate by ducking main.
+      // the outgoing clip's audio fades out while the incoming fades in — a
+      // true acrossfade (export: acrossfade c1=tri:c2=tri), not a duck to
+      // silence. Both gains sum into the analyser, so music ducking keys off
+      // the crossfaded voice exactly as the export's sidechain.
       const voiceGainVal = (p.voiceVolume ?? 1) * fade * dissolveFade
-      if (graphReadyRef.current && voiceGainRef.current) {
-        voiceGainRef.current.gain.value = voiceGainVal
+      const incomingGainVal = dissolve ? (p.voiceVolume ?? 1) * fade * cfw.inc : 0
+      if (graphReadyRef.current) {
+        if (voiceGainRef.current) voiceGainRef.current.gain.value = voiceGainVal
+        if (incomingGainRef.current) incomingGainRef.current.gain.value = incomingGainVal
       } else if (main) {
         main.volume = voiceGainVal
+      }
+      // The secondary decoder is seek-pinned to the incoming head a few lines
+      // below; let it actually play during a dissolve so its audio reaches
+      // incomingGain, then pause it again outside the window so it never
+      // bleeds through. Its playback rate tracks the timeline, so the seek
+      // guard keeps it sample-aligned with the export's acrossfade.
+      const m2 = main2Ref.current
+      if (m2) {
+        if (dissolve && p.playing && m2.paused) m2.play().catch(() => {})
+        else if ((!dissolve || !p.playing) && !m2.paused) m2.pause()
       }
 
       // Keep the raw source video out of removed spans every frame. The native
@@ -699,6 +733,41 @@ export default function Preview(props: Props): JSX.Element {
             ctx.drawImage(bufs[idx], vx, vy, vw, vh)
           }
           ctx.globalAlpha = 1
+        } else if (dissolve && main2 && main2.readyState >= 2) {
+          // True linear crossfade A*(1-p) + B*p, matching the export's
+          // xfade=transition=fade. Drawing both frames straight onto the stage
+          // compounds the alphas and leaks the background — the outgoing frame
+          // would drop faster than linear and mid-dissolve would dip dark.
+          // Blend into a transparent buffer with additive compositing instead,
+          // then blit the fully-opaque result once. main2 is seek-pinned to the
+          // incoming head (above), so the sample stays export-aligned while
+          // scrubbing too.
+          const db = dissolveBufRef.current ?? (dissolveBufRef.current = document.createElement('canvas'))
+          const bw = Math.max(1, Math.round(vw))
+          const bh = Math.max(1, Math.round(vh))
+          if (db.width !== bw) db.width = bw
+          if (db.height !== bh) db.height = bh
+          const dctx = db.getContext('2d')
+          if (dctx) {
+            dctx.globalCompositeOperation = 'source-over'
+            dctx.clearRect(0, 0, bw, bh)
+            dctx.save()
+            dctx.globalAlpha = dissolveFade
+            dctx.translate(zoom.cx * bw, zoom.cy * bh)
+            dctx.scale(zoom.zoom, zoom.zoom)
+            dctx.drawImage(frameImg, -zoom.cx * bw, -zoom.cy * bh, bw, bh)
+            dctx.restore()
+            dctx.globalCompositeOperation = 'lighter'
+            dctx.save()
+            dctx.globalAlpha = cfw.inc
+            dctx.translate(zoom.cx * bw, zoom.cy * bh)
+            dctx.scale(zoom.zoom, zoom.zoom)
+            dctx.drawImage(main2, -zoom.cx * bw, -zoom.cy * bh, bw, bh)
+            dctx.restore()
+            dctx.globalCompositeOperation = 'source-over'
+            dctx.globalAlpha = 1
+            ctx.drawImage(db, vx, vy, vw, vh)
+          }
         } else {
           ctx.save()
           ctx.globalAlpha = dissolveFade
@@ -710,14 +779,12 @@ export default function Preview(props: Props): JSX.Element {
         }
       }
 
-      // Incoming-clip frame blended over the outgoing frame during a dissolve.
-      // Drawn at alpha = progress; main above is drawn at 1 - progress, so the
-      // two layers sum to 1 and reproduce xfade's additive crossfade. main2 is
-      // seek-only (pinned to toBaseT earlier), so this frame is sample-aligned
-      // with the export even while scrubbing.
-      if (main2 && main2.readyState >= 2 && dissolve) {
+      // Motion-blur dissolves keep the legacy overlay: the mb buffers hold the
+      // outgoing frames and main2 is laid on top at alpha = progress. (The
+      // non-mb path above blends into a buffer for an exact linear xfade.)
+      if (s.motionBlur && main2 && main2.readyState >= 2 && dissolve) {
         ctx.save()
-        ctx.globalAlpha = dissolve.progress
+        ctx.globalAlpha = cfw.inc
         ctx.translate(vx + zoom.cx * vw, vy + zoom.cy * vh)
         ctx.scale(zoom.zoom, zoom.zoom)
         ctx.drawImage(main2, -zoom.cx * vw, -zoom.cy * vh, vw, vh)

@@ -15,6 +15,13 @@ import {
   normalizeRect,
   type Crop
 } from '../../../shared/region-mapping'
+import {
+  buildWizardReport,
+  findBlackHoleDevice,
+  formatBytes,
+  METER_SIGNAL_THRESHOLD,
+  type AudioProbeResult
+} from '../../../shared/audio-check'
 import { registerRecordingController } from '../recording-controller'
 
 interface Source { id: string; name: string; thumbnail: string; bounds: SourceBounds }
@@ -43,6 +50,9 @@ export default function Recorder(): JSX.Element {
   const [audio, setAudio] = useState(true)
   const [systemAudio, setSystemAudio] = useState(false)
   const [audioDevice, setAudioDevice] = useState<string>('')
+  // Which audioinput device feeds the system track. On Mac this is the BlackHole
+  // virtual device; defaults to it the moment the user enables system audio.
+  const [systemAudioDevice, setSystemAudioDevice] = useState<string>('')
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([])
   const [cameraOn, setCameraOn] = useState(true)
   const [mouseTracking, setMouseTracking] = useState(true)
@@ -62,11 +72,35 @@ export default function Recorder(): JSX.Element {
   const [err, setErr] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [hookOk, setHookOk] = useState(true)
+  // First-run readiness probe (permissions / BlackHole / disk) from the main
+  // process. The banner is rendered from `buildWizardReport(probe, ...)`; when
+  // null (main not ready yet) the banner simply stays hidden.
+  const [probe, setProbe] = useState<AudioProbeResult | null>(null)
+  const [probeBusy, setProbeBusy] = useState(false)
+  const [readinessDismissed, setReadinessDismissed] = useState(false)
+  // Long-recording disk guard state, pushed from the main process while a
+  // session is live. The warn banner is rendered from this; the critical event
+  // (main process already finalized the file) is handled inline by stopping the
+  // local encoders and sending the user home.
+  const [diskWarn, setDiskWarn] = useState<{ freeBytes: number; warnBytes: number } | null>(null)
+  // First-run baseline metrics (time-to-first-export, manual-fix count). Polled
+  // lightly so the readout stays live through a record → edit → export session.
+  const [metrics, setMetrics] = useState<Awaited<ReturnType<typeof window.api.getMetrics>> | null>(null)
+  // Pre-record level test. RMS in [0,1]; -1 means "not metered yet". The live
+  // meter updates these every frame while the test runs; the last reading is
+  // kept afterwards so the readiness report's "电平测试" row reflects reality.
+  const [metering, setMetering] = useState(false)
+  const [micLevel, setMicLevel] = useState(-1)
+  const [systemLevel, setSystemLevel] = useState(-1)
 
   const mediaRef = useRef<MediaRecorder | null>(null)
   const camMediaRef = useRef<MediaRecorder | null>(null)
+  const micMediaRef = useRef<MediaRecorder | null>(null)
+  const systemMediaRef = useRef<MediaRecorder | null>(null)
   const streamRef = useRef<MediaStream | null>(null)
   const camStreamRef = useRef<MediaStream | null>(null)
+  const micStreamRef = useRef<MediaStream | null>(null)
+  const systemStreamRef = useRef<MediaStream | null>(null)
   const sessionRef = useRef<string | null>(null)
   const timerRef = useRef<number | null>(null)
   const countdownTimerRef = useRef<number | null>(null)
@@ -83,6 +117,13 @@ export default function Recorder(): JSX.Element {
     anchorY: number
     start: Crop
   } | null>(null)
+  // Live pre-record level meter: one AudioContext + two AnalyserNodes (mic /
+  // system). The test streams are held here so stopping the test (or starting a
+  // real recording) can release the devices immediately.
+  const meterCtxRef = useRef<AudioContext | null>(null)
+  const meterRafRef = useRef<number | null>(null)
+  const meterMicRef = useRef<{ stream: MediaStream; analyser: AnalyserNode } | null>(null)
+  const meterSysRef = useRef<{ stream: MediaStream; analyser: AnalyserNode } | null>(null)
 
   useEffect(() => {
     window.api.getSources().then(setSources).catch((e) => setErr(String(e)))
@@ -94,9 +135,24 @@ export default function Recorder(): JSX.Element {
       ?.enumerateDevices()
       .then((list) => setDevices(list.filter((d) => d.kind === 'audioinput')))
       .catch(() => {})
+    void window.api
+      .checkAudioSetup()
+      .then((p) => setProbe(p))
+      .catch(() => {
+        /* main not ready yet; the readiness banner simply stays hidden */
+      })
     return () => {
       if (countdownTimerRef.current) window.clearInterval(countdownTimerRef.current)
       if (timerRef.current) window.clearInterval(timerRef.current)
+      // Tear down the pre-record level test so the mic/BlackHole devices are
+      // released before the page unmounts (otherwise they stay busy).
+      if (meterRafRef.current) cancelAnimationFrame(meterRafRef.current)
+      meterMicRef.current?.stream.getTracks().forEach((t) => t.stop())
+      meterSysRef.current?.stream.getTracks().forEach((t) => t.stop())
+      meterMicRef.current = null
+      meterSysRef.current = null
+      void meterCtxRef.current?.close()
+      meterCtxRef.current = null
       // Unmounting while a session is live (view change, reload, window close):
       // flush the encoders and ask the main process to finalize, so the file is
       // complete and a project is created instead of leaving a truncated orphan.
@@ -105,12 +161,187 @@ export default function Recorder(): JSX.Element {
       if (sid) {
         try { mediaRef.current?.stop() } catch { /* already stopped */ }
         try { camMediaRef.current?.stop() } catch { /* already stopped */ }
+        try { micMediaRef.current?.stop() } catch { /* already stopped */ }
+        try { systemMediaRef.current?.stop() } catch { /* already stopped */ }
         streamRef.current?.getTracks().forEach((t) => t.stop())
         camStreamRef.current?.getTracks().forEach((t) => t.stop())
+        micStreamRef.current?.getTracks().forEach((t) => t.stop())
+        systemStreamRef.current?.getTracks().forEach((t) => t.stop())
         try { window.api.stopRecord(sid) } catch { /* main process may be gone */ }
       }
     }
   }, [])
+
+  // Long-recording disk guard: the main process watches free space on the
+  // recordings volume while a session is live and pushes warn/critical events.
+  // On critical it has already finalized the file to protect it, so we only
+  // tear down the local encoders and send the user home to the saved project.
+  // The metrics readout is refreshed on a slow interval so the first-export
+  // baseline stays live through a record → edit → export session.
+  useEffect(() => {
+    const offWarn = window.api.onDiskWarn((info) => setDiskWarn(info))
+    const offCrit = window.api.onDiskCritical((info) => {
+      setDiskWarn(null)
+      try { mediaRef.current?.stop() } catch { /* not running */ }
+      try { camMediaRef.current?.stop() } catch { /* not running */ }
+      try { micMediaRef.current?.stop() } catch { /* not running */ }
+      try { systemMediaRef.current?.stop() } catch { /* not running */ }
+      streamRef.current?.getTracks().forEach((t) => t.stop())
+      camStreamRef.current?.getTracks().forEach((t) => t.stop())
+      micStreamRef.current?.getTracks().forEach((t) => t.stop())
+      systemStreamRef.current?.getTracks().forEach((t) => t.stop())
+      if (timerRef.current) window.clearInterval(timerRef.current)
+      sessionRef.current = null
+      mediaRef.current = null
+      camMediaRef.current = null
+      micMediaRef.current = null
+      systemMediaRef.current = null
+      setRecording(false)
+      setPaused(false)
+      setErr(
+        `磁盘空间不足（剩余 ${formatBytes(info.freeBytes)}），为避免文件损坏录制已自动停止并保存。请清理磁盘空间后到项目列表查看。`
+      )
+      setView('home')
+    })
+    void window.api.getMetrics().then(setMetrics).catch(() => {})
+    const t = window.setInterval(() => {
+      void window.api.getMetrics().then(setMetrics).catch(() => {})
+    }, 5000)
+    return () => {
+      offWarn()
+      offCrit()
+      window.clearInterval(t)
+    }
+  }, [setView])
+
+  const recheckProbe = useCallback(async (): Promise<void> => {
+    setProbeBusy(true)
+    setReadinessDismissed(false)
+    try {
+      const p = await window.api.checkAudioSetup()
+      setProbe(p)
+      const list = await navigator.mediaDevices?.enumerateDevices()
+      if (list) setDevices(list.filter((d) => d.kind === 'audioinput'))
+    } catch {
+      /* main not ready / probe failed */
+    } finally {
+      setProbeBusy(false)
+    }
+  }, [])
+
+  const requestMic = useCallback((): void => {
+    window.api.askPermission('microphone').then(() => void recheckProbe())
+  }, [recheckProbe])
+
+  const requestCamera = useCallback((): void => {
+    window.api.askPermission('camera').then(() => void recheckProbe())
+  }, [recheckProbe])
+
+  const openScreenSettings = useCallback((): void => {
+    void window.api.openPermissionSettings('screen')
+    setErr('已打开屏幕录制权限设置。授权后请完全退出并重新打开应用，权限才会生效。')
+  }, [])
+
+  const installBlackHole = useCallback((): void => {
+    void window.api.installBlackHole()
+  }, [])
+
+  // The moment system audio is enabled, default its device selector to the
+  // installed BlackHole virtual input (if it is visible to the renderer). This
+  // removes the "which device is the system sound?" guesswork that trips up
+  // first-time users. Re-runs whenever the device list refreshes (e.g. after a
+  // permission grant reveals real labels).
+  useEffect(() => {
+    if (!systemAudio) return
+    if (systemAudioDevice) return
+    const bh = findBlackHoleDevice(devices)
+    if (bh) setSystemAudioDevice(bh.deviceId)
+  }, [systemAudio, systemAudioDevice, devices])
+
+  // Stop the pre-record level test. Cancels the rAF loop and releases the mic /
+  // BlackHole devices; the last RMS reading is kept so the readiness report's
+  // "电平测试" row still reflects what was just measured.
+  const stopMeterTest = useCallback((): void => {
+    if (meterRafRef.current) cancelAnimationFrame(meterRafRef.current)
+    meterRafRef.current = null
+    meterMicRef.current?.stream.getTracks().forEach((t) => t.stop())
+    meterSysRef.current?.stream.getTracks().forEach((t) => t.stop())
+    meterMicRef.current = null
+    meterSysRef.current = null
+    void meterCtxRef.current?.close()
+    meterCtxRef.current = null
+    setMetering(false)
+  }, [])
+
+  // Toggle the live pre-record level meter. Opens the selected mic (and the
+  // system/BlackHole device when system audio is on) without recording, feeds
+  // them through AnalyserNodes, and streams RMS readings into state every frame
+  // so the readiness report shows a real "正在拾音 / 无信号" verdict. Opening the
+  // mic here also triggers the macOS permission prompt — the intended "点测试
+  // 电平触发授权" flow.
+  const toggleMeterTest = useCallback((): void => {
+    if (metering) {
+      stopMeterTest()
+      return
+    }
+    setErr(null)
+    const ctx = new AudioContext()
+    void ctx.resume()
+    meterCtxRef.current = ctx
+    const buf = new Float32Array(1024)
+    const readRms = (a: AnalyserNode): number => {
+      a.getFloatTimeDomainData(buf)
+      let sum = 0
+      for (let i = 0; i < buf.length; i++) sum += buf[i] * buf[i]
+      return Math.min(1, Math.sqrt(sum / buf.length))
+    }
+    const tick = (): void => {
+      if (meterMicRef.current) setMicLevel(readRms(meterMicRef.current.analyser))
+      if (meterSysRef.current) setSystemLevel(readRms(meterSysRef.current.analyser))
+      meterRafRef.current = requestAnimationFrame(tick)
+    }
+    const constraintsFor = (deviceId: string): MediaTrackConstraints => ({
+      deviceId: deviceId ? { exact: deviceId } : undefined,
+      echoCancellation: false,
+      noiseSuppression: false
+    })
+    ;(async (): Promise<void> => {
+      try {
+        if (audio) {
+          const s = await navigator.mediaDevices.getUserMedia({
+            audio: constraintsFor(audioDevice),
+            video: false
+          })
+          const an = ctx.createAnalyser()
+          an.fftSize = 1024
+          ctx.createMediaStreamSource(s).connect(an)
+          meterMicRef.current = { stream: s, analyser: an }
+          setMicLevel(0)
+        }
+        if (systemAudio) {
+          const s = await navigator.mediaDevices.getUserMedia({
+            audio: constraintsFor(systemAudioDevice),
+            video: false
+          })
+          const an = ctx.createAnalyser()
+          an.fftSize = 1024
+          ctx.createMediaStreamSource(s).connect(an)
+          meterSysRef.current = { stream: s, analyser: an }
+          setSystemLevel(0)
+        }
+        // A successful getUserMedia grants the renderer real device labels;
+        // refresh the list so BlackHole becomes detectable and the selectors
+        // show names instead of blank placeholders.
+        const list = await navigator.mediaDevices?.enumerateDevices()
+        if (list) setDevices(list.filter((d) => d.kind === 'audioinput'))
+        setMetering(true)
+        meterRafRef.current = requestAnimationFrame(tick)
+      } catch (e) {
+        setErr(`电平测试失败：${String(e)}。Mac 上请在「系统设置 → 隐私与安全性 → 麦克风」中授权。`)
+        stopMeterTest()
+      }
+    })()
+  }, [metering, stopMeterTest, audio, systemAudio, audioDevice, systemAudioDevice])
 
   const selectedSource = sources.find((s) => s.id === selected) || null
 
@@ -219,6 +450,28 @@ export default function Recorder(): JSX.Element {
 
   const start = (): void => {
     if (!selected || countdown !== null) return
+    // Release the pre-record meter's hold on the mic / BlackHole devices before
+    // the real capture opens them, and freeze the last readings for the report.
+    if (metering) stopMeterTest()
+    // Refuse to start when the readiness probe reports a hard blocker (denied
+    // permission / missing BlackHole / full disk). This turns the old
+    // "recording fails with a cryptic error after you hit record" into a
+    // pre-flight check with a fix path — the core of a smooth first run.
+    if (probe) {
+      const r = buildWizardReport({
+        probe,
+        hasBlackHoleDevice: !!findBlackHoleDevice(devices),
+        systemAudioOn: systemAudio,
+        cameraOn: cameraOn,
+        micLevel,
+        systemLevel
+      })
+      if (!r.micReady || !r.cameraReady || !r.systemReady || !r.diskReady) {
+        setErr('录制前检查未通过：请先处理下方「录制前检查」中的问题（权限 / BlackHole / 磁盘），再开始录制。')
+        setReadinessDismissed(false)
+        return
+      }
+    }
     if (!countdownEnabled) {
       void beginRecording()
       return
@@ -250,13 +503,6 @@ export default function Recorder(): JSX.Element {
     if (!selected) return
     setErr(null)
     try {
-      const audioConstraints = audio
-        ? ({
-            deviceId: audioDevice ? { exact: audioDevice } : undefined,
-            echoCancellation: false,
-            noiseSuppression: false
-          } as MediaTrackConstraints)
-        : false
       // Hide the OS cursor so we can redraw a smoothed custom cursor in
       // preview/export without double-drawing. Some Chromium builds reject the
       // `cursor` constraint → fall back to normal capture and disable the
@@ -273,20 +519,61 @@ export default function Recorder(): JSX.Element {
       if (mouseTracking) videoConstraints.cursor = 'never'
       let stream: MediaStream
       let cursorHidden = false
+      // Screen capture is VIDEO-ONLY. Mic and system audio are captured on
+      // separate MediaStreams / MediaRecorders so each lands in its own file and
+      // can be processed (denoise / normalize / gain) independently at export,
+      // then muxed as two distinct AAC tracks — the core of "麦克风与系统声分轨".
       try {
         stream = await navigator.mediaDevices.getUserMedia({
-          audio: audioConstraints,
+          audio: false,
           video: videoConstraints
         } as MediaStreamConstraints)
         cursorHidden = mouseTracking
       } catch {
         delete videoConstraints.cursor
         stream = await navigator.mediaDevices.getUserMedia({
-          audio: audioConstraints,
+          audio: false,
           video: videoConstraints
         } as MediaStreamConstraints)
       }
       streamRef.current = stream
+
+      // Mic track — its own stream, its own file, its own encoder timeline.
+      let micStream: MediaStream | null = null
+      if (audio) {
+        try {
+          micStream = await navigator.mediaDevices.getUserMedia({
+            audio: {
+              deviceId: audioDevice ? { exact: audioDevice } : undefined,
+              echoCancellation: false,
+              noiseSuppression: false
+            },
+            video: false
+          })
+        } catch {
+          setErr('麦克风不可用，将不录制人声。')
+        }
+      }
+      micStreamRef.current = micStream
+
+      // System / BlackHole track — its own stream and file. Failing to open it
+      // degrades to "no system track" instead of aborting the whole recording.
+      let systemStream: MediaStream | null = null
+      if (systemAudio) {
+        try {
+          systemStream = await navigator.mediaDevices.getUserMedia({
+            audio: {
+              deviceId: systemAudioDevice ? { exact: systemAudioDevice } : undefined,
+              echoCancellation: false,
+              noiseSuppression: false
+            },
+            video: false
+          })
+        } catch {
+          setErr('系统声音设备（BlackHole）不可用，将不录制系统声。请检查下方「录制前检查」。')
+        }
+      }
+      systemStreamRef.current = systemStream
 
       let camStream: MediaStream | null = null
       if (cameraOn) {
@@ -302,14 +589,14 @@ export default function Recorder(): JSX.Element {
       camStreamRef.current = camStream
 
       const { sessionId } = await window.api.startRecord({
-        audio,
+        audio: !!micStream,
         mouseTracking,
         keyTracking,
         keyPrivacyMode,
         customCursor: cursorHidden,
         fps: 30,
         camera: !!camStream,
-        systemAudio,
+        systemAudio: !!systemStream,
         sourceBounds: selectedSource?.bounds,
         crop: cropEnabled
           ? { x: crop.x, y: crop.y, w: Math.max(16, crop.w), h: Math.max(16, crop.h) }
@@ -317,10 +604,34 @@ export default function Recorder(): JSX.Element {
       })
       sessionRef.current = sessionId
 
-      const rec = new MediaRecorder(stream, { mimeType: 'video/webm;codecs=vp9,opus' })
+      // Build an audio-only MediaRecorder that pipes chunks to a main-process
+      // track append channel and reports its encoder start so the main process
+      // can align it to the screen timeline (screen PTS = 0 anchor).
+      const startAudioRec = (
+        src: MediaStream,
+        send: (sid: string, chunk: ArrayBuffer) => void,
+        source: 'mic' | 'system'
+      ): MediaRecorder => {
+        const mime = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+          ? 'audio/webm;codecs=opus'
+          : 'audio/webm'
+        const r = new MediaRecorder(src, { mimeType: mime })
+        r.ondataavailable = (e) => {
+          if (e.data.size > 0 && sessionRef.current) {
+            void e.data.arrayBuffer().then((b) => send(sessionRef.current!, b))
+          }
+        }
+        r.start(500)
+        window.api.reportEncoderStart(sessionId, source, Date.now())
+        return r
+      }
+
+      // Screen recorder starts FIRST: its encoder start is the timeline anchor
+      // the main process rebases every other track to.
+      const rec = new MediaRecorder(stream, { mimeType: 'video/webm;codecs=vp9' })
       rec.ondataavailable = (e) => {
         if (e.data.size > 0 && sessionRef.current) {
-          e.data.arrayBuffer().then((buf) => window.api.sendChunk(sessionRef.current!, buf))
+          void e.data.arrayBuffer().then((buf) => window.api.sendChunk(sessionRef.current!, buf))
         }
       }
       rec.start(500)
@@ -333,11 +644,14 @@ export default function Recorder(): JSX.Element {
       window.api.reportEncoderStart(sessionId, 'screen', Date.now())
       mediaRef.current = rec
 
+      if (micStream) micMediaRef.current = startAudioRec(micStream, window.api.sendMicChunk, 'mic')
+      if (systemStream) systemMediaRef.current = startAudioRec(systemStream, window.api.sendSystemChunk, 'system')
+
       if (camStream) {
         const camRec = new MediaRecorder(camStream, { mimeType: 'video/webm;codecs=vp9' })
         camRec.ondataavailable = (e) => {
           if (e.data.size > 0 && sessionRef.current) {
-            e.data.arrayBuffer().then((buf) => window.api.sendCameraChunk(sessionRef.current!, buf))
+            void e.data.arrayBuffer().then((buf) => window.api.sendCameraChunk(sessionRef.current!, buf))
           }
         }
         camRec.start(500)
@@ -364,16 +678,24 @@ export default function Recorder(): JSX.Element {
       // orphaned recording directory.
       try { mediaRef.current?.stop() } catch { /* not running */ }
       try { camMediaRef.current?.stop() } catch { /* not running */ }
+      try { micMediaRef.current?.stop() } catch { /* not running */ }
+      try { systemMediaRef.current?.stop() } catch { /* not running */ }
       streamRef.current?.getTracks().forEach((t) => t.stop())
       camStreamRef.current?.getTracks().forEach((t) => t.stop())
+      micStreamRef.current?.getTracks().forEach((t) => t.stop())
+      systemStreamRef.current?.getTracks().forEach((t) => t.stop())
       if (sessionRef.current) {
         try { window.api.cancelRecord(sessionRef.current) } catch { /* main gone */ }
         sessionRef.current = null
       }
       mediaRef.current = null
       camMediaRef.current = null
+      micMediaRef.current = null
+      systemMediaRef.current = null
       streamRef.current = null
       camStreamRef.current = null
+      micStreamRef.current = null
+      systemStreamRef.current = null
       setRecording(false)
       setPaused(false)
     }
@@ -398,6 +720,8 @@ export default function Recorder(): JSX.Element {
     try {
       rec.pause()
       camMediaRef.current?.pause()
+      micMediaRef.current?.pause()
+      systemMediaRef.current?.pause()
       await window.api.pauseRecord(sessionRef.current)
     } catch {
       /* main process may already be gone */
@@ -415,6 +739,8 @@ export default function Recorder(): JSX.Element {
     resumeRecording(pauseStateRef.current, Date.now())
     if (mediaRef.current?.state === 'paused') mediaRef.current.resume()
     if (camMediaRef.current?.state === 'paused') camMediaRef.current.resume()
+    if (micMediaRef.current?.state === 'paused') micMediaRef.current.resume()
+    if (systemMediaRef.current?.state === 'paused') systemMediaRef.current.resume()
     setPaused(false)
   }
 
@@ -428,8 +754,12 @@ export default function Recorder(): JSX.Element {
     try {
       mediaRef.current?.stop()
       camMediaRef.current?.stop()
+      micMediaRef.current?.stop()
+      systemMediaRef.current?.stop()
       streamRef.current?.getTracks().forEach((t) => t.stop())
       camStreamRef.current?.getTracks().forEach((t) => t.stop())
+      micStreamRef.current?.getTracks().forEach((t) => t.stop())
+      systemStreamRef.current?.getTracks().forEach((t) => t.stop())
       if (sid) {
         const meta: ProjectMeta = await window.api.stopRecord(sid)
         setProject(meta)
@@ -438,8 +768,12 @@ export default function Recorder(): JSX.Element {
     } finally {
       mediaRef.current = null
       camMediaRef.current = null
+      micMediaRef.current = null
+      systemMediaRef.current = null
       streamRef.current = null
       camStreamRef.current = null
+      micStreamRef.current = null
+      systemStreamRef.current = null
       setRecording(false)
       setPaused(false)
       setBusy(false)
@@ -469,6 +803,46 @@ export default function Recorder(): JSX.Element {
     const m = Math.floor(s / 60)
     const r = s % 60
     return `${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`
+  }
+
+  // Render-time readiness report. Pure: same inputs → same rows/tips, so the
+  // Mac M2 acceptance run can assert the exact onboarding copy from unit tests.
+  const report = probe
+    ? buildWizardReport({
+        probe,
+        hasBlackHoleDevice: !!findBlackHoleDevice(devices),
+        systemAudioOn: systemAudio,
+        cameraOn: cameraOn,
+        micLevel,
+        systemLevel
+      })
+    : null
+  const hasReadinessIssue =
+    !!report &&
+    (report.rows.some((r) => r.level === 'warn' || r.level === 'error') ||
+      !report.micReady ||
+      !report.cameraReady ||
+      !report.systemReady ||
+      !report.diskReady)
+  const levelColor = (level: string): string =>
+    level === 'ok' ? '#34d399' : level === 'warn' ? '#fbbf24' : '#fca5a5'
+
+  // Pre-record live meter: RMS in [0,1] → bar width + color. Color thresholds
+  // mirror buildWizardReport so the bar and the readiness row always agree.
+  const meterPct = (level: number): number => (level < 0 ? 0 : Math.min(100, level * 300))
+  const meterColor = (level: number): string =>
+    level < 0
+      ? '#3f3f46'
+      : level >= METER_SIGNAL_THRESHOLD
+        ? '#34d399'
+        : level > 0.0001
+          ? '#fbbf24'
+          : '#3f3f46'
+  const meterLabel = (level: number): string => {
+    if (level < 0) return '未测试'
+    if (level >= METER_SIGNAL_THRESHOLD) return '信号正常'
+    if (level > 0.0001) return '信号偏弱'
+    return '无信号'
   }
 
   return (
@@ -536,6 +910,62 @@ export default function Recorder(): JSX.Element {
               />{' '}
               系统声音（需 BlackHole）
             </label>
+            {systemAudio && (
+              <select
+                style={selectStyle}
+                value={systemAudioDevice}
+                onChange={(e) => setSystemAudioDevice(e.target.value)}
+                title="系统声音从哪个虚拟设备采集（通常为 BlackHole 2ch）"
+              >
+                <option value="">默认输入设备</option>
+                {devices.map((d) => (
+                  <option key={d.deviceId} value={d.deviceId}>
+                    {d.label || `设备 ${d.deviceId.slice(0, 6)}`}
+                  </option>
+                ))}
+              </select>
+            )}
+            {(audio || systemAudio) && (
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <button className="btn" style={{ padding: '4px 10px' }} onClick={toggleMeterTest}>
+                  {metering ? '■ 停止电平测试' : '测试电平'}
+                </button>
+                {audio && (
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <span style={{ fontSize: 11, color: 'var(--muted)', minWidth: 36 }}>人声</span>
+                    <div style={{ width: 90, height: 8, background: 'var(--bg-3)', borderRadius: 4, overflow: 'hidden' }}>
+                      <div
+                        style={{
+                          width: `${meterPct(micLevel)}%`,
+                          height: '100%',
+                          background: meterColor(micLevel),
+                          transition: 'width 60ms linear, background 120ms'
+                        }}
+                      />
+                    </div>
+                    <span style={{ fontSize: 11, color: meterColor(micLevel), minWidth: 56 }}>{meterLabel(micLevel)}</span>
+                  </div>
+                )}
+                {systemAudio && (
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <span style={{ fontSize: 11, color: 'var(--muted)', minWidth: 36 }}>系统声</span>
+                    <div style={{ width: 90, height: 8, background: 'var(--bg-3)', borderRadius: 4, overflow: 'hidden' }}>
+                      <div
+                        style={{
+                          width: `${meterPct(systemLevel)}%`,
+                          height: '100%',
+                          background: meterColor(systemLevel),
+                          transition: 'width 60ms linear, background 120ms'
+                        }}
+                      />
+                    </div>
+                    <span style={{ fontSize: 11, color: meterColor(systemLevel), minWidth: 56 }}>
+                      {meterLabel(systemLevel)}
+                    </span>
+                  </div>
+                )}
+              </div>
+            )}
             <label className="toggle-row" style={{ gap: 6 }}>
               <input type="checkbox" checked={cameraOn} onChange={(e) => setCameraOn(e.target.checked)} /> 摄像头画中画
             </label>
@@ -553,6 +983,14 @@ export default function Recorder(): JSX.Element {
             <label className="toggle-row" style={{ gap: 6 }}>
               <input type="checkbox" checked={countdownEnabled} onChange={(e) => setCountdownEnabled(e.target.checked)} /> 开始前倒计时 3 秒
             </label>
+            <button
+              className="btn"
+              style={{ padding: '2px 10px', fontSize: 12 }}
+              onClick={toggleMeterTest}
+              disabled={recording || busy}
+            >
+              {metering ? '■ 停止电平测试' : '测试电平'}
+            </button>
             <div style={{ marginLeft: 'auto' }}>
               <button className="btn primary" onClick={start} disabled={!selected}>● 开始录制</button>
             </div>
@@ -560,17 +998,128 @@ export default function Recorder(): JSX.Element {
         )}
       </div>
 
+      {report && hasReadinessIssue && !recording && !readinessDismissed && (
+        <div className="card" style={{ padding: 12, fontSize: 12, lineHeight: 1.8 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8 }}>
+            <b>录制前检查</b>
+            <button
+              className="btn"
+              style={{ padding: '2px 8px', fontSize: 11 }}
+              onClick={() => void recheckProbe()}
+              disabled={probeBusy}
+            >
+              {probeBusy ? '检测中…' : '重新检测'}
+            </button>
+            <button
+              className="btn"
+              style={{ padding: '2px 8px', fontSize: 11 }}
+              onClick={() => setReadinessDismissed(true)}
+            >
+              忽略
+            </button>
+          </div>
+          {report.rows
+            .filter((r) => r.level !== 'info')
+            .map((row) => (
+              <div key={row.key} style={{ display: 'flex', gap: 8, alignItems: 'flex-start', flexWrap: 'wrap' }}>
+                <span style={{ color: levelColor(row.level), minWidth: 84 }}>{row.label}</span>
+                <span style={{ flex: 1, minWidth: 160 }}>{row.message}</span>
+                {row.key === 'mic' && row.level !== 'ok' && probe?.platform === 'darwin' && (
+                  <button className="btn" style={{ padding: '2px 8px', fontSize: 11 }} onClick={requestMic}>
+                    请求权限
+                  </button>
+                )}
+                {row.key === 'mic' && row.level === 'error' && probe?.platform === 'darwin' && (
+                  <button
+                    className="btn"
+                    style={{ padding: '2px 8px', fontSize: 11 }}
+                    onClick={() => window.api.openPermissionSettings('microphone')}
+                  >
+                    打开设置
+                  </button>
+                )}
+                {row.key === 'camera' && row.level !== 'ok' && probe?.platform === 'darwin' && (
+                  <button className="btn" style={{ padding: '2px 8px', fontSize: 11 }} onClick={requestCamera}>
+                    请求权限
+                  </button>
+                )}
+                {row.key === 'camera' && row.level === 'error' && probe?.platform === 'darwin' && (
+                  <button
+                    className="btn"
+                    style={{ padding: '2px 8px', fontSize: 11 }}
+                    onClick={() => window.api.openPermissionSettings('camera')}
+                  >
+                    打开设置
+                  </button>
+                )}
+                {row.key === 'screen' && row.level !== 'ok' && probe?.platform === 'darwin' && (
+                  <button className="btn" style={{ padding: '2px 8px', fontSize: 11 }} onClick={openScreenSettings}>
+                    打开设置
+                  </button>
+                )}
+                {row.key === 'blackhole' && row.level !== 'ok' && probe?.platform === 'darwin' && (
+                  <button className="btn" style={{ padding: '2px 8px', fontSize: 11 }} onClick={installBlackHole}>
+                    终端安装
+                  </button>
+                )}
+              </div>
+            ))}
+          {report.tips.length > 0 && (
+            <ul style={{ margin: '8px 0 0', paddingLeft: 18, color: 'var(--muted)' }}>
+              {report.tips.map((t, i) => (
+                <li key={i}>{t}</li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+
+      {diskWarn && (
+        <div className="card" style={{ padding: 12, color: '#fbbf24', fontSize: 12, lineHeight: 1.7 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <b>磁盘空间不足</b>
+            <span>
+              剩余 {formatBytes(diskWarn.freeBytes)}（低于 {formatBytes(diskWarn.warnBytes)} 警戒线）。录制继续中，
+              请尽快清理磁盘空间，否则录制将自动停止以保护文件不被损坏。
+            </span>
+            <button
+              className="btn"
+              style={{ padding: '2px 8px', fontSize: 11, marginLeft: 'auto' }}
+              onClick={() => setDiskWarn(null)}
+            >
+              知道了
+            </button>
+          </div>
+        </div>
+      )}
+
+      {metrics && (
+        <div className="card" style={{ padding: 10, fontSize: 11, color: 'var(--muted)', lineHeight: 1.7 }}>
+          首次导出基线：
+          {metrics.firstExportReady ? (
+            <>
+              首次导出耗时 {((metrics.timeToFirstExportMs ?? 0) / 60000).toFixed(1)} 分钟 · 首次录制后手动修改{' '}
+              {metrics.firstProjectEditsBeforeExport} 处 · 导出失败 {metrics.exportFailuresBeforeFirstSuccess} 次 · 重录{' '}
+              {metrics.reRecordsAtFirstExport ?? 0} 次
+            </>
+          ) : (
+            <>尚未完成首次导出（已录制 {metrics.recordingStarts} 次）</>
+          )}
+          <button
+            className="btn"
+            style={{ padding: '1px 6px', fontSize: 10, marginLeft: 8 }}
+            onClick={() => void window.api.resetMetrics().then(setMetrics)}
+          >
+            重置基线
+          </button>
+        </div>
+      )}
+
       {err && <div className="card" style={{ padding: 12, color: '#fca5a5' }}>{err}</div>}
 
       {!hookOk && (
         <div className="card" style={{ padding: 10, color: '#fbbf24', fontSize: 12, lineHeight: 1.7 }}>
           全局点击钩子（uiohook）未加载：录制时无法捕获其他应用里的点击，点击涟漪与基于点击的自动缩放不会触发。请确认依赖已正确安装。
-        </div>
-      )}
-
-      {!recording && systemAudio && (
-        <div className="card" style={{ padding: 10, color: 'var(--muted)', fontSize: 12, lineHeight: 1.7 }}>
-          Mac 无法直接捕获系统声音。请安装 <b>BlackHole</b>（brew install blackhole-2ch），在「音频 MIDI 设置」里把输出设为 BlackHole，然后在上方输入设备下拉中选择 BlackHole 即可录制系统声音。
         </div>
       )}
 

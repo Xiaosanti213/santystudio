@@ -18,8 +18,9 @@ export interface PauseState {
 }
 
 // Which renderer MediaRecorder is reporting its encoder start. `screen` is the
-// output timeline anchor; `camera` is aligned relative to it.
-export type EncoderSource = 'screen' | 'camera'
+// output timeline anchor; `camera`, `mic` and `system` are aligned relative to
+// it (each may start a few ms later, so their PTS is shifted forward at finalize).
+export type EncoderSource = 'screen' | 'camera' | 'mic' | 'system'
 
 export function createPauseState(): PauseState {
   return { pausedAt: null, pausedOffset: 0 }

@@ -5,6 +5,8 @@ import { mainWindow } from './index'
 import {
   appendCameraChunk,
   appendChunk,
+  appendMicChunk,
+  appendSystemChunk,
   cancelSession,
   pauseSession,
   reportEncoderStart,
@@ -29,10 +31,28 @@ import { sanitizeFileName } from '../shared/project-name'
 import { exportVideo, exportGif, probe, isExportAborted } from './ffmpeg'
 import { transcribe, whisperStatus } from './whisper'
 import type { TranscribeOptions } from './whisper'
-import { generateChapters, llmStatus } from './llm'
+import { detectFillerWords, generateChapters, generateEditDraft, llmStatus } from './llm'
+import type { EditDraft, EditSkill } from '../shared/types'
+import type { FillerResult } from '../shared/filler'
 import { markClick } from './mouse-tracker'
 import { globalHookAvailable } from './global-hook'
-import { projectPath } from './paths'
+import { freeBytesOn, projectPath, recordingsDir } from './paths'
+import {
+  askMediaPermission,
+  checkAudioSetup,
+  installBlackHole,
+  openPrivacySettings,
+  type PermissionKind
+} from './audio-check'
+import {
+  getMetrics,
+  recordExportFailure,
+  recordExportSuccess,
+  recordProjectEdit,
+  recordRecordingFinalized,
+  recordRecordingStart,
+  resetMetrics
+} from './metrics'
 import { loadSettings, saveSettings, isEncryptionAvailable } from './settings'
 import { configFromSettings, getHotkeyStatus, registerRecordHotkeys } from './hotkeys'
 import { sendHotkeyAction } from './index'
@@ -73,25 +93,42 @@ export function registerIpcHandlers(): void {
     }))
   })
 
-  ipcMain.handle('record:start', (_e, options: RecordOptions) => startSession(options))
+  ipcMain.handle('record:start', (_e, options: RecordOptions) => {
+    recordRecordingStart()
+    return startSession(options)
+  })
   ipcMain.on('record:chunk', (_e, sessionId: string, chunk: ArrayBuffer) =>
     appendChunk(sessionId, chunk)
   )
   ipcMain.on('record:cameraChunk', (_e, sessionId: string, chunk: ArrayBuffer) =>
     appendCameraChunk(sessionId, chunk)
   )
+  // Mic and system audio are captured as independent MediaRecorder streams in
+  // the renderer (the screen capture is video-only) so the editor can mix them
+  // separately at export time.
+  ipcMain.on('record:micChunk', (_e, sessionId: string, chunk: ArrayBuffer) =>
+    appendMicChunk(sessionId, chunk)
+  )
+  ipcMain.on('record:systemChunk', (_e, sessionId: string, chunk: ArrayBuffer) =>
+    appendSystemChunk(sessionId, chunk)
+  )
   // Renderer reports the wall-clock instant each MediaRecorder began emitting
   // frames (right after rec.start()), on the same Unix-epoch clock the main
   // process used for the session `startedAt`. The main process turns this into
   // the startup offset that re-anchors cursor/clicks/keys and aligns the camera
-  // PiP to the picture. Fire-and-forget; the offset is also persisted to the
-  // session marker so crash recovery stays aligned.
+  // PiP and the separate audio tracks to the picture. Fire-and-forget; the
+  // offset is also persisted to the session marker so crash recovery stays
+  // aligned.
   ipcMain.on(
     'record:encoderStarted',
-    (_e, sessionId: string, source: 'screen' | 'camera', ts: number) =>
+    (_e, sessionId: string, source: 'screen' | 'camera' | 'mic' | 'system', ts: number) =>
       reportEncoderStart(sessionId, source, ts)
   )
-  ipcMain.handle('record:stop', async (_e, sessionId: string) => stopSession(sessionId))
+  ipcMain.handle('record:stop', async (_e, sessionId: string) => {
+    const meta = await stopSession(sessionId)
+    if (meta) recordRecordingFinalized(meta.id)
+    return meta
+  })
   ipcMain.handle('record:pause', (_e, sessionId: string) => pauseSession(sessionId))
   ipcMain.handle('record:resume', (_e, sessionId: string) => resumeSession(sessionId))
   ipcMain.handle('record:globalHookAvailable', () => globalHookAvailable())
@@ -130,6 +167,7 @@ export function registerIpcHandlers(): void {
   ipcMain.handle('project:get', (_e, id: string) => loadProject(id))
   ipcMain.handle('project:save', (_e, meta: ProjectMeta) => {
     saveProject(normalizeProject(meta))
+    recordProjectEdit(meta.id)
     return true
   })
   ipcMain.handle('project:delete', (_e, id: string) => {
@@ -226,6 +264,30 @@ export function registerIpcHandlers(): void {
     return chapters
   })
 
+  // Returns a proposed edit draft without modifying the project. The renderer
+  // previews it live and only commits (via the undo history) once the user
+  // confirms, so a bad LLM pass never silently overwrites existing edits.
+  ipcMain.handle(
+    'project:editDraft',
+    async (_e, id: string, skill: EditSkill, hint?: string): Promise<EditDraft> => {
+      const meta = loadProject(id)
+      if (!meta) throw new Error('项目不存在')
+      return generateEditDraft(meta.subtitles, skill, hint, meta.duration, meta.mouse)
+    }
+  )
+
+  // Returns detected filler-word ids without modifying the project, so the
+  // renderer can preview and commit them through the undo history (consistent
+  // with project:editDraft).
+  ipcMain.handle(
+    'project:fillerWords',
+    async (_e, id: string, hint?: string): Promise<FillerResult> => {
+      const meta = loadProject(id)
+      if (!meta) throw new Error('项目不存在')
+      return detectFillerWords(meta.subtitles, hint)
+    }
+  )
+
   let exportAbort: AbortController | null = null
 
   const runExportWithCancel = async (task: (signal: AbortSignal) => Promise<void>): Promise<boolean> => {
@@ -252,11 +314,18 @@ export function registerIpcHandlers(): void {
     // tell, since both a fresh project and an all-cut project store [].
     const hasEdits = (meta.removedSubs?.length ?? 0) > 0 || (meta.manualCuts?.length ?? 0) > 0
     const clips = hasEdits ? (meta.clips ?? []) : undefined
-    return runExportWithCancel((signal) =>
-      exportVideo(meta, options, clips, (p) => {
-        mainWindow?.webContents.send('export:progress', p)
-      }, signal)
-    )
+    try {
+      const ok = await runExportWithCancel((signal) =>
+        exportVideo(meta, options, clips, (p) => {
+          mainWindow?.webContents.send('export:progress', p)
+        }, signal)
+      )
+      if (ok) recordExportSuccess('video', options.projectId)
+      return ok
+    } catch (e) {
+      recordExportFailure()
+      throw e
+    }
   })
 
   ipcMain.handle('project:exportGif', async (_e, options: ExportOptions, gifOptions) => {
@@ -264,11 +333,18 @@ export function registerIpcHandlers(): void {
     if (!meta) throw new Error('项目不存在')
     const hasEdits = (meta.removedSubs?.length ?? 0) > 0 || (meta.manualCuts?.length ?? 0) > 0
     const clips = hasEdits ? (meta.clips ?? []) : undefined
-    return runExportWithCancel((signal) =>
-      exportGif(meta, options, clips, gifOptions ?? {}, (p) => {
-        mainWindow?.webContents.send('export:progress', p)
-      }, signal)
-    )
+    try {
+      const ok = await runExportWithCancel((signal) =>
+        exportGif(meta, options, clips, gifOptions ?? {}, (p) => {
+          mainWindow?.webContents.send('export:progress', p)
+        }, signal)
+      )
+      if (ok) recordExportSuccess('gif', options.projectId)
+      return ok
+    } catch (e) {
+      recordExportFailure()
+      throw e
+    }
   })
 
   ipcMain.handle('project:cancelExport', () => {
@@ -331,5 +407,21 @@ export function registerIpcHandlers(): void {
       filters: [{ name: '音频', extensions: ['mp3', 'wav', 'm4a', 'aac', 'flac', 'ogg', 'opus'] }]
     })
     return res.canceled ? null : res.filePaths[0]
+  })
+
+  // First-run readiness: permission state (mic/camera/screen), BlackHole
+  // install state, and free disk on the recordings volume. The renderer merges
+  // this with its own device list to render the "录制前检查" banner.
+  ipcMain.handle('setup:checkAudio', () => checkAudioSetup(recordingsDir()))
+  ipcMain.handle('setup:askPermission', (_e, kind: PermissionKind) => askMediaPermission(kind))
+  ipcMain.handle('setup:openPermissionSettings', (_e, kind: PermissionKind) =>
+    openPrivacySettings(kind)
+  )
+  ipcMain.handle('setup:installBlackHole', () => installBlackHole())
+  ipcMain.handle('setup:diskFree', () => freeBytesOn(recordingsDir()))
+  ipcMain.handle('metrics:get', () => getMetrics())
+  ipcMain.handle('metrics:reset', () => {
+    resetMetrics()
+    return getMetrics()
   })
 }

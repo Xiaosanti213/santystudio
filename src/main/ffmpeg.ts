@@ -172,6 +172,49 @@ export async function transcodeToMp4(
   await run(args)
 }
 
+// Mux a video-only MP4 with up to two independent audio tracks (mic = track 0,
+// system = track 1 when both are present). Each stream is delayed by its
+// encoder-start offset relative to the screen's PTS=0, so a mic/system recorder
+// that fired a few frames late still lines up with the picture. The video is
+// stream-copied (no re-encode), audio is re-encoded to AAC, and `-shortest`
+// trims to the picture length. On failure the caller falls back to the
+// video-only file, so a broken audio capture never strands the recording.
+export async function muxAudioTracks(opts: {
+  videoPath: string
+  output: string
+  micPath?: string
+  systemPath?: string
+  micDelayMs?: number
+  systemDelayMs?: number
+}): Promise<void> {
+  const { videoPath, output, micPath, systemPath } = opts
+  const micDelay = Math.max(0, Math.round(opts.micDelayMs ?? 0))
+  const sysDelay = Math.max(0, Math.round(opts.systemDelayMs ?? 0))
+  const args = ['-y', '-i', videoPath]
+  const filter: string[] = []
+  const maps: string[] = ['-map', '0:v']
+  let next = 1
+  const addTrack = (path: string, label: string, delayMs: number): void => {
+    args.push('-i', path)
+    const idx = next++
+    const d = delayMs > 0 ? `adelay=${delayMs}:all=1,` : ''
+    filter.push(`[${idx}:a]${d}aresample=async=1[${label}];`)
+    maps.push('-map', `[${label}]`)
+  }
+  const micOn = !!micPath && existsSync(micPath)
+  const sysOn = !!systemPath && existsSync(systemPath)
+  if (micOn) addTrack(micPath!, 'mic', micDelay)
+  if (sysOn) addTrack(systemPath!, 'sys', sysDelay)
+  if (!micOn && !sysOn) {
+    await run(['-y', '-i', videoPath, '-map', '0:v', '-c', 'copy', '-movflags', '+faststart', output])
+    return
+  }
+  args.push('-filter_complex', filter.join(''))
+  args.push(...maps)
+  args.push('-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k', '-shortest', '-movflags', '+faststart', output)
+  await run(args)
+}
+
 export async function cutClip(
   input: string,
   start: number,
@@ -776,50 +819,74 @@ export async function exportVideo(
   } else {
     graph.push(`${vList}concat=n=${effective.length}:v=1:a=0[rawv];`)
   }
-  if (hasAudio) {
+  // Track layout (written by the recorder's mux step): track 0 is the mic when
+  // present, track 1 is the system audio when present. Legacy projects recorded
+  // a single mixed track → track 0, hasSystemTrack undefined → treated as mic.
+  const hasMic = hasAudio && meta.hasMicTrack !== false
+  const hasSys = hasAudio && meta.hasSystemTrack === true
+  const micSrc = hasMic ? '0:a:0' : null
+  const sysSrc = hasSys ? (hasMic ? '0:a:1' : '0:a:0') : null
+
+  // Clip-trim + concat one audio track onto the edited timeline. Mirrors the
+  // video stage (same sourceStart/sourceEnd windows, same dissolve cross-fade)
+  // so each track stays glued to the picture. Returns the concatenated label.
+  const concatAudioTrack = (src: string, prefix: string): string => {
     effective.forEach((c, i) => {
-      const a = `a${i}`
+      const a = `${prefix}${i}`
       const srcEnd = c.sourceStart + (c.end - c.start)
-      graph.push(`[0:a]atrim=start=${c.sourceStart}:end=${srcEnd},asetpts=PTS-STARTPTS[${a}];`)
+      graph.push(`[${src}]atrim=start=${c.sourceStart}:end=${srcEnd},asetpts=PTS-STARTPTS[${a}];`)
     })
     if (useDissolve) {
-      // acrossfade always overlaps the tail of the first input with the head of
-      // the second by `d` seconds — no offset needed, it lines up with xfade
-      // automatically because each input is trimmed to the same clip length.
-      let prev = 'a0'
+      let prev = `${prefix}0`
       for (let i = 1; i < effective.length; i++) {
-        const out = i === effective.length - 1 ? 'rawa' : `ax${i}`
-        graph.push(`[${prev}][a${i}]acrossfade=d=${transitionDur.toFixed(6)}:c1=tri:c2=tri[${out}];`)
+        const out = i === effective.length - 1 ? `${prefix}raw` : `${prefix}x${i}`
+        graph.push(`[${prev}][${prefix}${i}]acrossfade=d=${transitionDur.toFixed(6)}:c1=tri:c2=tri[${out}];`)
         prev = out
       }
-    } else {
-      const aList = effective.map((_, i) => `[a${i}]`).join('')
-      graph.push(`${aList}concat=n=${effective.length}:v=0:a=1[rawa];`)
+      return `${prefix}raw`
     }
+    const aList = effective.map((_, i) => `[${prefix}${i}]`).join('')
+    graph.push(`${aList}concat=n=${effective.length}:v=0:a=1[${prefix}raw];`)
+    return `${prefix}raw`
   }
 
-  // Voice track (after optional denoise / loudness normalisation). Applied on
-  // the concatenated audio, entirely independent of the video stage and the
-  // (untouched) timeline, so it cannot desync cursor/subs/zoom.
+  // Build voice (mic) and system tracks independently. Denoise / loudness
+  // normalisation and the per-track volume only touch the track they apply to,
+  // so turning up the system sound never re-amplifies background hiss in the
+  // voice track (and vice-versa). Both fold together before the music bed.
   let finalAudio: string | null = null
-  if (hasAudio) {
-    if (options.audioNormalize || options.audioDenoise) {
-      graph.push(...buildAudioFilterChain('rawa', 'aud', {
-        normalize: options.audioNormalize,
-        denoise: options.audioDenoise
-      }))
-      finalAudio = 'aud'
-    } else {
-      finalAudio = 'rawa'
+  if (hasMic || hasSys) {
+    let micLabel: string | null = null
+    if (hasMic && micSrc) {
+      micLabel = concatAudioTrack(micSrc, 'm')
+      if (options.audioNormalize || options.audioDenoise) {
+        graph.push(...buildAudioFilterChain(micLabel, 'aud', {
+          normalize: options.audioNormalize,
+          denoise: options.audioDenoise
+        }))
+        micLabel = 'aud'
+      }
+      const voiceVol = options.voiceVolume ?? 1
+      if (Math.abs(voiceVol - 1) > 1e-6) {
+        graph.push(`[${micLabel}]volume=${voiceVol.toFixed(3)}[voice];`)
+        micLabel = 'voice'
+      }
     }
-  }
-
-  // Global voice gain. Applied to the voice only, before the music mix, so the
-  // music bed keeps its own level while the user dials speech up or down.
-  const voiceVol = options.voiceVolume ?? 1
-  if (finalAudio && Math.abs(voiceVol - 1) > 1e-6) {
-    graph.push(`[${finalAudio}]volume=${voiceVol.toFixed(3)}[voice];`)
-    finalAudio = 'voice'
+    let sysLabel: string | null = null
+    if (hasSys && sysSrc) {
+      sysLabel = concatAudioTrack(sysSrc, 's')
+      const sysVol = options.systemVolume ?? 1
+      if (Math.abs(sysVol - 1) > 1e-6) {
+        graph.push(`[${sysLabel}]volume=${sysVol.toFixed(3)}[sysv];`)
+        sysLabel = 'sysv'
+      }
+    }
+    if (micLabel && sysLabel) {
+      graph.push(`[${micLabel}][${sysLabel}]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[mixvs];`)
+      finalAudio = 'mixvs'
+    } else {
+      finalAudio = micLabel ?? sysLabel
+    }
   }
 
   // Background music: trim/loop to exactly the edited duration, then amix it

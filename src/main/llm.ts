@@ -1,5 +1,8 @@
 import { randomUUID } from 'crypto'
-import type { Chapter, SubtitleSegment } from '../shared/types'
+import type { Chapter, DraftDeletion, DraftHighlight, DraftZoom, EditDraft, EditSkill, MousePoint, SubtitleSegment } from '../shared/types'
+import { buildDraftPrompt, heuristicEditDraft, subsInside, transcriptText } from '../shared/edit-skills'
+import { applyLlmFillers, ruleBasedFillerWords } from '../shared/filler'
+import type { FillerResult } from '../shared/filler'
 
 interface LlmConfig {
   apiKey: string
@@ -15,13 +18,6 @@ function readConfig(): LlmConfig | null {
     baseUrl: process.env.SANTY_LLM_BASE_URL || 'https://api.openai.com/v1',
     model: process.env.SANTY_LLM_MODEL || 'gpt-4o-mini'
   }
-}
-
-function transcriptText(subs: SubtitleSegment[]): string {
-  return subs
-    .slice(0, 600)
-    .map((s) => `[${s.start.toFixed(1)}s] ${s.text}`)
-    .join('\n')
 }
 
 function parseChapters(raw: string): Chapter[] {
@@ -98,6 +94,236 @@ export async function generateChapters(subs: SubtitleSegment[], hint?: string): 
   const fromLlm = await chatChapters(subs, hint)
   if (fromLlm.length > 0) return fromLlm
   return heuristicChapters(subs)
+}
+
+function clamp(v: number, lo: number, hi: number): number {
+  return Math.max(lo, Math.min(hi, v))
+}
+
+function parseDraft(raw: string, skill: EditSkill, subs: SubtitleSegment[]): EditDraft | null {
+  const start = raw.indexOf('{')
+  const end = raw.lastIndexOf('}')
+  if (start < 0 || end <= start) return null
+  let obj: {
+    summary?: unknown
+    deletions?: unknown
+    chapters?: unknown
+    highlights?: unknown
+    zooms?: unknown
+  }
+  try {
+    obj = JSON.parse(raw.slice(start, end + 1)) as typeof obj
+  } catch {
+    return null
+  }
+
+  const deletions: DraftDeletion[] = Array.isArray(obj.deletions)
+    ? (obj.deletions as Array<Record<string, unknown>>)
+        .filter(
+          (d) => typeof d.start === 'number' && typeof d.end === 'number' && (d.end as number) > (d.start as number)
+        )
+        .map((d) => {
+          const s = d.start as number
+          const e = d.end as number
+          return {
+            id: randomUUID(),
+            start: s,
+            end: e,
+            reason: typeof d.reason === 'string' ? d.reason : '',
+            subIds: subsInside(s, e, subs)
+          }
+        })
+    : []
+
+  const chapters: Chapter[] = Array.isArray(obj.chapters)
+    ? (obj.chapters as Array<Record<string, unknown>>)
+        .filter((c) => typeof c.title === 'string' && typeof c.start === 'number')
+        .map((c) => ({ id: randomUUID(), title: c.title as string, start: c.start as number }))
+        .sort((a, b) => a.start - b.start)
+    : []
+
+  const highlights: DraftHighlight[] = Array.isArray(obj.highlights)
+    ? (obj.highlights as Array<Record<string, unknown>>)
+        .filter(
+          (h) =>
+            typeof h.start === 'number' &&
+            typeof h.end === 'number' &&
+            (h.end as number) > (h.start as number)
+        )
+        .map((h) => ({
+          id: randomUUID(),
+          start: h.start as number,
+          end: h.end as number,
+          label: typeof h.label === 'string' ? h.label : '重点片段',
+          reason: typeof h.reason === 'string' ? h.reason : ''
+        }))
+        .sort((a, b) => a.start - b.start)
+    : []
+
+  const zooms: DraftZoom[] = Array.isArray(obj.zooms)
+    ? (obj.zooms as Array<Record<string, unknown>>)
+        .filter((z) => typeof z.t === 'number' && typeof z.zoom === 'number')
+        .map((z) => ({
+          id: randomUUID(),
+          t: z.t as number,
+          zoom: clamp(z.zoom as number, 1, 1.6),
+          cx: typeof z.cx === 'number' ? clamp(z.cx as number, 0, 1) : undefined,
+          cy: typeof z.cy === 'number' ? clamp(z.cy as number, 0, 1) : undefined,
+          reason: typeof z.reason === 'string' ? z.reason : ''
+        }))
+        .sort((a, b) => a.t - b.t)
+    : []
+
+  if (deletions.length === 0 && chapters.length === 0 && highlights.length === 0 && zooms.length === 0) {
+    return null
+  }
+
+  return {
+    skill,
+    summary: typeof obj.summary === 'string' ? obj.summary : '',
+    deletions,
+    chapters,
+    highlights,
+    zooms
+  }
+}
+
+function resolveZoomCoords(zooms: DraftZoom[], mouse: MousePoint[]): DraftZoom[] {
+  return zooms.map((z) => {
+    if (typeof z.cx === 'number' && typeof z.cy === 'number') return z
+    const near = mouse.filter((p) => Math.abs(p.t / 1000 - z.t) < 1.5)
+    let cx = 0.5
+    let cy = 0.5
+    if (near.length > 0) {
+      cx = near.reduce((s, p) => s + p.x, 0) / near.length
+      cy = near.reduce((s, p) => s + p.y, 0) / near.length
+    }
+    return { ...z, cx, cy }
+  })
+}
+
+async function chatDraft(
+  subs: SubtitleSegment[],
+  skill: EditSkill,
+  hint: string | undefined,
+  duration: number,
+  mouse: MousePoint[]
+): Promise<EditDraft | null> {
+  const cfg = readConfig()
+  if (!cfg) return null
+  const { system, user } = buildDraftPrompt(skill, hint, subs, duration)
+  try {
+    const res = await fetch(`${cfg.baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${cfg.apiKey}`
+      },
+      body: JSON.stringify({
+        model: cfg.model,
+        temperature: 0.3,
+        messages: [
+          { role: 'system', content: system },
+          { role: 'user', content: user }
+        ]
+      })
+    })
+    if (!res.ok) return null
+    const data = (await res.json()) as { choices?: { message?: { content?: string } }[] }
+    const content = data?.choices?.[0]?.message?.content || ''
+    const draft = parseDraft(content, skill, subs)
+    if (!draft) return null
+    return { ...draft, zooms: resolveZoomCoords(draft.zooms, mouse) }
+  } catch {
+    return null
+  }
+}
+
+export async function generateEditDraft(
+  subs: SubtitleSegment[],
+  skill: EditSkill,
+  hint: string | undefined,
+  duration: number,
+  mouse: MousePoint[]
+): Promise<EditDraft> {
+  if (subs.length === 0) return heuristicEditDraft(subs, duration, skill)
+  const fromLlm = await chatDraft(subs, skill, hint, duration, mouse)
+  if (fromLlm) return fromLlm
+  return heuristicEditDraft(subs, duration, skill)
+}
+
+const FILLER_MAX_SEGMENTS = 400
+
+function parseFillerJudgement(raw: string): Array<{ index: number; fillers: string[] }> {
+  const start = raw.indexOf('{')
+  const end = raw.lastIndexOf('}')
+  if (start < 0 || end <= start) return []
+  let obj: { segments?: unknown }
+  try {
+    obj = JSON.parse(raw.slice(start, end + 1)) as typeof obj
+  } catch {
+    return []
+  }
+  if (!Array.isArray(obj.segments)) return []
+  const out: Array<{ index: number; fillers: string[] }> = []
+  for (const s of obj.segments as Array<Record<string, unknown>>) {
+    if (typeof s.index !== 'number') continue
+    const fillers = Array.isArray(s.fillers)
+      ? ((s.fillers as unknown[]).filter((f) => typeof f === 'string') as string[])
+      : []
+    out.push({ index: s.index, fillers })
+  }
+  return out
+}
+
+// Semantic filler detection: the LLM judges *which* phrases are discourse
+// markers per sentence (so a real "那个东西" is not deleted), then we map its
+// answers back to exact word ids in shared/filler.ts. Without an LLM configured
+// (or on any failure) we fall back to the rule-based dictionary.
+async function chatFillerWords(subs: SubtitleSegment[], hint?: string): Promise<FillerResult | null> {
+  const cfg = readConfig()
+  if (!cfg) return null
+  const limited = subs.slice(0, FILLER_MAX_SEGMENTS)
+  const transcript = limited.map((s, i) => `[${i}] ${s.text}`).join('\n')
+  const prompt =
+    `You are a transcript cleaner for a vlog / podcast. In each line, identify filler words, ` +
+    `hesitations and verbal tics that carry no real meaning and can be deleted without breaking ` +
+    `the sentence (e.g. "嗯","啊","呃","那个","就是说","你知道","我觉得","um","uh","you know",` +
+    `"i mean","basically","actually"). CRITICAL: do NOT mark content words even if they resemble ` +
+    `fillers — "那个东西" means "that thing" and must be kept. Return ONLY a JSON object ` +
+    `{"segments":[{"index":0,"fillers":["嗯","那个"]},...]} where fillers are exact substrings of ` +
+    `the line. Lines with no filler get an empty array or can be omitted. ` +
+    (hint ? `User intent: ${hint}. ` : '') +
+    `Transcript (one line per segment, [index] prefix):\n${transcript}`
+  try {
+    const res = await fetch(`${cfg.baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cfg.apiKey}` },
+      body: JSON.stringify({
+        model: cfg.model,
+        temperature: 0.2,
+        messages: [
+          { role: 'system', content: 'You return only valid JSON, no markdown, no commentary.' },
+          { role: 'user', content: prompt }
+        ]
+      })
+    })
+    if (!res.ok) return null
+    const data = (await res.json()) as { choices?: { message?: { content?: string } }[] }
+    const content = data?.choices?.[0]?.message?.content || ''
+    const judged = parseFillerJudgement(content)
+    if (judged.length === 0) return null
+    return applyLlmFillers(subs, judged)
+  } catch {
+    return null
+  }
+}
+
+export async function detectFillerWords(subs: SubtitleSegment[], hint?: string): Promise<FillerResult> {
+  if (subs.length === 0) return { items: [], wordIds: [], source: 'rule' }
+  const fromLlm = await chatFillerWords(subs, hint)
+  if (fromLlm && fromLlm.wordIds.length > 0) return fromLlm
+  return ruleBasedFillerWords(subs)
 }
 
 export function llmStatus(): { configured: boolean; model: string } {

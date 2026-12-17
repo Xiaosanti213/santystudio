@@ -150,6 +150,20 @@ export function hitTransition(T: number, clips: Clip[], dur: number): Transition
   return null
 }
 
+// Linear (triangular) crossfade envelope shared by the export's
+// xfade=transition=fade and acrossfade=c1=tri:c2=tri, and by the preview's
+// video blend + voice gains. `out` weights the from-clip (tail) and `inc` the
+// to-clip (head); they always sum to 1, so the mid-dissolve mix is full
+// brightness and full loudness — never the dark dip / silence a compounded
+// two-layer canvas draw or a duck-to-zero would produce. Progress is clamped
+// to [0,1] to stay robust to FP drift right at the seam endpoints.
+export function crossfadeWeights(progress: number): { out: number; inc: number } {
+  // NaN has no meaningful progress → treat as the window start (fully outgoing).
+  // ±Infinity clamp to the endpoints (Math.min/max handle them natively).
+  const p = Number.isNaN(progress) ? 0 : Math.min(1, Math.max(0, progress))
+  return { out: 1 - p, inc: p }
+}
+
 // Apply the base→transitioned compression to a list of objects whose time
 // fields are named in `fields`. A generic helper so ffmpeg.ts can remap every
 // downstream series (masks, annotations, chapters, ...) with one call instead
