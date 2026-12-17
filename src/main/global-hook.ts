@@ -38,7 +38,10 @@ function getHook(): Uiohook | null {
   if (cached !== undefined) return cached
   try {
     const req = createRequire(import.meta.url)
-    cached = req('uiohook-napi') as Uiohook
+    // uiohook-napi exports the EventEmitter instance as `uIOhook`, not as the
+    // module object itself. Taking the module root leaves `.on` undefined.
+    const mod = req('uiohook-napi') as { uIOhook?: Uiohook }
+    cached = mod?.uIOhook ?? null
   } catch {
     cached = null
   }
