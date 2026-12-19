@@ -10,7 +10,6 @@ import {
   writeFileSync
 } from 'fs'
 import { join } from 'path'
-import ffmpegStatic from 'ffmpeg-static'
 import { freeBytesOn, projectsDir, recordingsDir } from './paths'
 import { mainWindow } from './index'
 import {
@@ -26,7 +25,7 @@ import {
   stopMouseTracking
 } from './mouse-tracker'
 import { pauseKeyTracking, resumeKeyTracking, startKeyTracking, stopKeyTracking } from './key-tracker'
-import { probe, transcodeToMp4, muxAudioTracks, type VideoInfo } from './ffmpeg'
+import { probe, transcodeToMp4, muxAudioTracks, resolveFfmpeg, type VideoInfo } from './ffmpeg'
 import { saveProject } from './store'
 import { normalizeProject } from '../shared/defaults'
 import type { KeyPressEvent, MousePoint, ProjectMeta, RecordOptions } from '../shared/types'
@@ -84,8 +83,7 @@ interface PersistedSession {
 const active = new Map<string, ActiveSession>()
 
 function ffmpegBin(): string {
-  const p = (ffmpegStatic as unknown as string) || ''
-  return p && existsSync(p) ? p : 'ffmpeg'
+  return resolveFfmpeg()
 }
 
 export function hasActiveSession(): boolean {

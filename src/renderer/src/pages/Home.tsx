@@ -152,7 +152,22 @@ export default function Home(): JSX.Element {
             const busy = busyId === p.id
             return (
               <div key={p.id} className="card project-card" onClick={() => open(p)}>
-                <div className="thumb" style={{ backgroundImage: `url(${toMediaUrl(p.videoPath)})`, position: 'relative' }}>
+                <div className="thumb" style={{ position: 'relative', overflow: 'hidden' }}>
+                  {!lost && (
+                    <video
+                      className="thumb-video"
+                      src={toMediaUrl(p.videoPath)}
+                      muted
+                      playsInline
+                      preload="metadata"
+                      // 定位到首帧附近：浏览器不会把 mp4 当 CSS 背景渲染，
+                      // 必须用 <video> 元素 + currentTime 才能显示缩略图。
+                      onLoadedMetadata={(e) => {
+                        const v = e.currentTarget
+                        try { v.currentTime = Math.min(0.1, Math.max(0, v.duration / 2)) } catch { /* not seekable */ }
+                      }}
+                    />
+                  )}
                   {lost && (
                     <div
                       onClick={(e) => { e.stopPropagation(); onRelocate(e, p) }}

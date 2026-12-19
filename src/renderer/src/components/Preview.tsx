@@ -363,6 +363,17 @@ export default function Preview(props: Props): JSX.Element {
     }
   }, [props.currentTime])
 
+  // 摄像头画中画必须与主播放头同步 seek：否则暂停/拖动进度条后，
+  // 主视频跳到新位置但摄像头停在旧帧（或首帧），画中画就看不到当前画面。
+  // camera-aligned.mp4 已在录制时与主屏时间轴对齐，直接用 currentTime。
+  useEffect(() => {
+    const c = camRef.current
+    if (!c || !props.cameraSrc) return
+    if (Math.abs(c.currentTime - props.currentTime) > 0.25) {
+      try { c.currentTime = props.currentTime } catch { /* not seekable yet */ }
+    }
+  }, [props.currentTime, props.cameraSrc])
+
   // Reposition background music whenever the playhead moves or the clip set
   // changes (which remaps source→edited coordinates). Intentionally separate
   // from the video seek above and unthrottled, so a manual scrub lands the
@@ -1444,7 +1455,19 @@ export default function Preview(props: Props): JSX.Element {
         style={{ display: 'none' }}
       />
       {props.cameraSrc && (
-        <video ref={camRef} src={toMediaUrl(props.cameraSrc)} muted playsInline style={{ display: 'none' }} />
+        <video
+          ref={camRef}
+          src={toMediaUrl(props.cameraSrc)}
+          muted
+          playsInline
+          preload="auto"
+          onLoadedData={(e) => {
+            // 首帧解码后立刻对齐播放头，让暂停状态下画中画也能显示当前画面。
+            const c = e.currentTarget
+            try { c.currentTime = props.currentTime } catch { /* not seekable yet */ }
+          }}
+          style={{ display: 'none' }}
+        />
       )}
       {props.musicSrc && (
         <audio ref={musicRef} src={toMediaUrl(props.musicSrc)} loop onLoadedMetadata={() => syncMusicRef.current()} style={{ display: 'none' }} />

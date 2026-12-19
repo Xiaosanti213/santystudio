@@ -35,10 +35,19 @@ import {
   transitionedDuration
 } from '../shared/transitions'
 
-function resolveFfmpeg(): string {
-  const p = (ffmpegStatic as unknown as string) || ''
-  if (p && existsSync(p)) return p
-  return 'ffmpeg'
+export function resolveFfmpeg(): string {
+  const raw = (ffmpegStatic as unknown as string) || ''
+  const candidate = raw && existsSync(raw) ? raw : 'ffmpeg'
+  // In a packaged app, ffmpeg-static resolves __dirname to a path inside
+  // app.asar. Electron's patched fs redirects existsSync() to .unpacked (so the
+  // check above passes), but spawn() does NOT go through that redirect and
+  // fails with ENOTDIR on the asar pseudo-path. Point child processes at the
+  // real .unpacked binary explicitly.
+  if (candidate !== 'ffmpeg' && candidate.includes('app.asar') && !candidate.includes('app.asar.unpacked')) {
+    const unpacked = candidate.replace('app.asar', 'app.asar.unpacked')
+    if (existsSync(unpacked)) return unpacked
+  }
+  return candidate
 }
 
 export class ExportAbortedError extends Error {

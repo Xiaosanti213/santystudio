@@ -138,7 +138,15 @@ export default function Timeline(props: Props): JSX.Element {
 
   return (
     <div className="timeline" ref={ref}>
-      <div className="ruler">
+      <div
+        className="ruler"
+        style={{ cursor: 'pointer' }}
+        onMouseDown={(e) => {
+          // 点击刻度尺任意位置直接跳转播放头（视频轨道单击也支持 seek）。
+          e.preventDefault()
+          onSeek(timeFromX(e.clientX))
+        }}
+      >
         <div className="track-label">时间</div>
         {Array.from({ length: ticks + 1 }).map((_, i) => (
           <div key={i} className="tick" style={{ left: TRACK_LEFT + i * tickStep * pxPerSec }} title={fmtTime(i * tickStep)} />

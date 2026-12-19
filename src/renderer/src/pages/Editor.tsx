@@ -172,11 +172,23 @@ export default function Editor(): JSX.Element {
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') {
         e.preventDefault()
         useHistory.getState().redo()
+      } else if (e.code === 'Space' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        // 空格键播放/暂停，Stop 时按播放头位置继续。
+        e.preventDefault()
+        setPlaying((p) => !p)
+      } else if (e.key === 'Home') {
+        e.preventDefault()
+        setPlaying(false)
+        setCurrentTime(0)
+      } else if (e.key === 'End') {
+        e.preventDefault()
+        setPlaying(false)
+        setCurrentTime(duration)
       }
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [])
+  }, [duration])
 
   if (!project) {
     return (
@@ -1607,10 +1619,26 @@ export default function Editor(): JSX.Element {
       </div>
       <div className="timeline-area">
         <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 8 }}>
-          <button className="btn" onClick={() => setPlaying((p) => !p)}>{playing ? '⏸ 暂停' : '▶ 播放'}</button>
-          <span style={{ fontVariantNumeric: 'tabular-nums', color: 'var(--muted)' }}>{fmtTime(currentTime)} / {fmtTime(duration)}</span>
+          <button
+            className="btn primary"
+            style={{ minWidth: 96, fontSize: 14 }}
+            onClick={() => setPlaying((p) => !p)}
+            title="播放/暂停（空格键）"
+          >
+            {playing ? '⏸ 暂停' : '▶ 播放'}
+          </button>
+          <button
+            className="btn"
+            onClick={() => { setPlaying(false); setCurrentTime(0) }}
+            title="回到开头（Home 键）"
+          >
+            ⏮ 开头
+          </button>
+          <span style={{ fontVariantNumeric: 'tabular-nums', color: 'var(--muted)', fontWeight: 600 }}>
+            {fmtTime(currentTime)} / {fmtTime(duration)}
+          </span>
           <span style={{ marginLeft: 'auto', color: 'var(--muted)', fontSize: 12 }}>
-            点击字幕块剪/恢复 · 视频轨道拖拽选区=手动剪辑 · 缩放轨道双击加关键帧
+            空格=播放/暂停 · 点刻度尺/视频轨道=跳转 · 拖拽视频轨道=剪辑 · 双击缩放轨道=关键帧
           </span>
         </div>
         <Timeline
