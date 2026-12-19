@@ -782,6 +782,14 @@ export default function Editor(): JSX.Element {
           {editingMasks ? '✓ 框选蒙版中' : '🖱 在预览上框选蒙版'}
         </button>
         {editingMasks && <span style={{ fontSize: 12, color: 'var(--muted)' }}>在画面上拖动创建，拖动手柄缩放，点击选中</span>}
+        <span className="sep" />
+        <button className="btn primary" onClick={() => setPlaying((p) => !p)} title="播放/暂停（空格键）">
+          {playing ? '⏸ 暂停' : '▶ 播放'}
+        </button>
+        <button className="btn" onClick={() => { setPlaying(false); setCurrentTime(0) }} title="回到开头（Home 键）">⏮ 开头</button>
+        <span style={{ fontVariantNumeric: 'tabular-nums', color: 'var(--muted)', fontSize: 13, fontWeight: 600 }}>
+          {fmtTime(currentTime)} / {fmtTime(duration)}
+        </span>
       </div>
       <div className="editor-body">
         <div className="preview-area" style={{ position: 'relative' }}>
