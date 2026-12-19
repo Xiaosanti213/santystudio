@@ -27,7 +27,7 @@ import {
 import { pauseKeyTracking, resumeKeyTracking, startKeyTracking, stopKeyTracking } from './key-tracker'
 import { probe, transcodeToMp4, muxAudioTracks, resolveFfmpeg, type VideoInfo } from './ffmpeg'
 import { saveProject } from './store'
-import { normalizeProject } from '../shared/defaults'
+import { defaultBeauty, normalizeProject } from '../shared/defaults'
 import type { KeyPressEvent, MousePoint, ProjectMeta, RecordOptions } from '../shared/types'
 
 export type { EncoderSource }
@@ -437,6 +437,10 @@ function persistSessionMeta(args: {
       position: 'br',
       margin: 24
     },
+    // Persist the beauty config chosen in the recorder preview, so the editor
+    // preview and the exported video match exactly what the user saw while
+    // recording (所见即所得). Fallback keeps old callers/behavior unchanged.
+    beauty: options.beauty ?? defaultBeauty(),
     autoZoom: true,
     cursorEffects: true,
     customCursor: options.customCursor,

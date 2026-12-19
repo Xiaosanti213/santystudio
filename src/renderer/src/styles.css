@@ -82,6 +82,8 @@ body {
 .source-item .thumb { width: 100%; aspect-ratio: 16/9; background: var(--bg-3) center/cover; display: block; }
 .source-item .name { padding: 8px 10px; font-size: 12px; background: var(--bg-2); }
 .record-controls { display: flex; align-items: center; gap: 14px; padding: 16px; }
+.cam-preview-card { padding: 16px; margin-bottom: 12px; }
+.cam-preview-card input[type="range"] { accent-color: var(--text); }
 .rec-dot { width: 14px; height: 14px; border-radius: 50%; background: var(--danger); animation: pulse 1.2s infinite; }
 @keyframes pulse { 0%,100%{opacity:1} 50%{opacity:.3} }
 .timer { font-variant-numeric: tabular-nums; font-size: 22px; font-weight: 600; }

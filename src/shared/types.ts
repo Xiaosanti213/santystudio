@@ -295,6 +295,9 @@ export interface RecordOptions {
   systemAudio: boolean
   crop?: { x: number; y: number; w: number; h: number }
   sourceBounds?: SourceBounds
+  // Beauty config chosen in the recorder preview. Persisted into the project so
+  // the exported video matches the what-you-see circular preview exactly.
+  beauty?: BeautyConfig
 }
 
 export interface RecordingSession {

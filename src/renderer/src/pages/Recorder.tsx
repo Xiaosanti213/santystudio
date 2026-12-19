@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useStore } from '../store/useStore'
-import type { KeyPrivacyMode, ProjectMeta, SourceBounds } from '../../../shared/types'
+import type { BeautyConfig, KeyPrivacyMode, ProjectMeta, SourceBounds } from '../../../shared/types'
+import { blendBeautyPixels } from '../../../shared/beauty'
+import { defaultBeauty } from '../../../shared/defaults'
 import {
   createPauseState,
   pauseRecording,
@@ -55,6 +57,10 @@ export default function Recorder(): JSX.Element {
   const [systemAudioDevice, setSystemAudioDevice] = useState<string>('')
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([])
   const [cameraOn, setCameraOn] = useState(true)
+  // What-you-see circular camera preview. Beauty defaults ON so the user can
+  // actually see the effect while positioning their face; the same config is
+  // persisted into the project so the editor/export match this preview.
+  const [beauty, setBeauty] = useState<BeautyConfig>(() => ({ ...defaultBeauty(), enabled: true }))
   const [mouseTracking, setMouseTracking] = useState(true)
   const [keyTracking, setKeyTracking] = useState(false)
   const [keyPrivacyMode, setKeyPrivacyMode] = useState<KeyPrivacyMode>('shortcuts')
@@ -99,6 +105,14 @@ export default function Recorder(): JSX.Element {
   const systemMediaRef = useRef<MediaRecorder | null>(null)
   const streamRef = useRef<MediaStream | null>(null)
   const camStreamRef = useRef<MediaStream | null>(null)
+  // Live circular camera preview (what you see = what gets recorded). Uses its
+  // own MediaStream opened on mount; when a real recording starts we reuse this
+  // same stream as the recording camera track so there is only one capture.
+  const previewStreamRef = useRef<MediaStream | null>(null)
+  const previewVideoRef = useRef<HTMLVideoElement | null>(null)
+  const previewCanvasRef = useRef<HTMLCanvasElement | null>(null)
+  const beautyBaseRef = useRef<HTMLCanvasElement | null>(null)
+  const beautySmoothRef = useRef<HTMLCanvasElement | null>(null)
   const micStreamRef = useRef<MediaStream | null>(null)
   const systemStreamRef = useRef<MediaStream | null>(null)
   const sessionRef = useRef<string | null>(null)
@@ -171,6 +185,128 @@ export default function Recorder(): JSX.Element {
       }
     }
   }, [])
+
+  // ---- Live circular camera preview -------------------------------------
+  // Opens one dedicated camera stream on mount and draws it into a circle with
+  // the EXACT same cover-crop + skin beauty math the editor/export use, so what
+  // the user sees while positioning their face equals the final video. The
+  // recording reuses this same stream (see beginRecording) so the camera is
+  // captured exactly once.
+  // Keep the latest beauty config available to the RAF draw loop without
+  // re-opening the camera stream on every slider change.
+  const beautyRef = useRef(beauty)
+  beautyRef.current = beauty
+  useEffect(() => {
+    let raf = 0
+    let cancelled = false
+
+    const renderBeautyFrame = (
+      source: CanvasImageSource,
+      w: number,
+      h: number,
+      cfg: BeautyConfig
+    ): HTMLCanvasElement | null => {
+      const out = beautyBaseRef.current ?? document.createElement('canvas')
+      beautyBaseRef.current = out
+      const smoothed = beautySmoothRef.current ?? document.createElement('canvas')
+      beautySmoothRef.current = smoothed
+      if (out.width !== w) out.width = w
+      if (out.height !== h) out.height = h
+      if (smoothed.width !== w) smoothed.width = w
+      if (smoothed.height !== h) smoothed.height = h
+      const octx = out.getContext('2d')
+      const sctx = smoothed.getContext('2d')
+      if (!octx || !sctx) return null
+      octx.drawImage(source, 0, 0, w, h)
+      try {
+        const base = octx.getImageData(0, 0, w, h)
+        sctx.filter = 'blur(2px) brightness(1.05) saturate(1.08) contrast(1.05)'
+        sctx.drawImage(source, 0, 0, w, h)
+        sctx.filter = 'none'
+        const smoothData = sctx.getImageData(0, 0, w, h)
+        const blended = blendBeautyPixels(base.data, smoothData.data, cfg, w, h)
+        const outData = new Uint8ClampedArray(new ArrayBuffer(blended.length))
+        outData.set(blended)
+        octx.putImageData(new ImageData(outData, w, h), 0, 0)
+      } catch {
+        return null
+      }
+      return out
+    }
+
+    const draw = (): void => {
+      if (cancelled) return
+      const canvas = previewCanvasRef.current
+      const video = previewVideoRef.current
+      if (canvas && video && video.readyState >= 2 && video.videoWidth > 0) {
+        const dpr = Math.min(window.devicePixelRatio || 1, 2)
+        const size = 176 // css px; canvas is square
+        const px = Math.round(size * dpr)
+        if (canvas.width !== px || canvas.height !== px) {
+          canvas.width = px
+          canvas.height = px
+        }
+        const ctx = canvas.getContext('2d')
+        if (ctx) {
+          ctx.clearRect(0, 0, px, px)
+          ctx.save()
+          ctx.beginPath()
+          ctx.arc(px / 2, px / 2, px / 2, 0, Math.PI * 2)
+          ctx.clip()
+          // Same cover math as the editor pip: cw2 = max(pip, pip*cAspect).
+          const cAspect = video.videoWidth / video.videoHeight || 16 / 9
+          const cw2 = Math.max(px, px * cAspect)
+          const ch2 = cw2 / cAspect
+          const cw = Math.round(cw2)
+          const ch = Math.round(ch2)
+          const cfg = beautyRef.current
+          let img: CanvasImageSource = video
+          if (cfg.enabled) {
+            const bc = renderBeautyFrame(video, cw, ch, cfg)
+            if (bc) img = bc
+          }
+          ctx.drawImage(img, (px - cw2) / 2, (px - ch2) / 2, cw2, ch2)
+          ctx.restore()
+        }
+      }
+      raf = requestAnimationFrame(draw)
+    }
+
+    // Open the preview camera stream. Failures are non-fatal (recording still
+    // works); the camera permission prompt is the same one recording needs.
+    if (cameraOn) {
+      navigator.mediaDevices
+        ?.getUserMedia({
+          audio: false,
+          video: { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } }
+        })
+        .then((s) => {
+          if (cancelled) {
+            s.getTracks().forEach((t) => t.stop())
+            return
+          }
+          previewStreamRef.current = s
+          const v = previewVideoRef.current
+          if (v) {
+            v.srcObject = s
+            void v.play().catch(() => {})
+          }
+        })
+        .catch(() => { /* preview unavailable; recording degrades gracefully */ })
+    }
+    raf = requestAnimationFrame(draw)
+
+    return () => {
+      cancelled = true
+      if (raf) cancelAnimationFrame(raf)
+      previewStreamRef.current?.getTracks().forEach((t) => t.stop())
+      previewStreamRef.current = null
+      if (previewVideoRef.current) previewVideoRef.current.srcObject = null
+    }
+    // Stream is opened once on mount; beauty changes are read via beautyRef so
+    // sliders don't re-open the camera.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cameraOn])
 
   // Long-recording disk guard: the main process watches free space on the
   // recordings volume while a session is live and pushes warn/critical events.
@@ -577,13 +713,25 @@ export default function Recorder(): JSX.Element {
 
       let camStream: MediaStream | null = null
       if (cameraOn) {
-        try {
-          camStream = await navigator.mediaDevices.getUserMedia({
-            audio: false,
-            video: { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } }
-          })
-        } catch {
-          setErr('摄像头不可用，将仅录制屏幕。')
+        // Reuse the live preview stream so the camera is captured exactly once
+        // and the recorded frames are identical to what the user saw. Open a
+        // fallback capture only if preview setup failed (e.g. late permission).
+        camStream = previewStreamRef.current
+        if (!camStream) {
+          try {
+            camStream = await navigator.mediaDevices.getUserMedia({
+              audio: false,
+              video: { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } }
+            })
+            previewStreamRef.current = camStream
+            const pv = previewVideoRef.current
+            if (pv) {
+              pv.srcObject = camStream
+              void pv.play().catch(() => {})
+            }
+          } catch {
+            setErr('摄像头不可用，将仅录制屏幕。')
+          }
         }
       }
       camStreamRef.current = camStream
@@ -597,6 +745,7 @@ export default function Recorder(): JSX.Element {
         fps: 30,
         camera: !!camStream,
         systemAudio: !!systemStream,
+        beauty: beautyRef.current,
         sourceBounds: selectedSource?.bounds,
         crop: cropEnabled
           ? { x: crop.x, y: crop.y, w: Math.max(16, crop.w), h: Math.max(16, crop.h) }
@@ -864,6 +1013,52 @@ export default function Recorder(): JSX.Element {
           <div style={{ fontSize: 128, fontWeight: 700, color: '#fff', lineHeight: 1 }}>{countdown}</div>
           <div style={{ color: '#ddd', fontSize: 16 }}>准备开始录制…</div>
           <button className="btn" onClick={cancelCountdown}>取消</button>
+        </div>
+      )}
+      {cameraOn && (
+        <div className="card cam-preview-card">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
+            <div style={{ position: 'relative', flex: '0 0 auto' }}>
+              <canvas
+                ref={previewCanvasRef}
+                style={{ width: 176, height: 176, display: 'block', borderRadius: '50%', background: '#000' }}
+              />
+              <video ref={previewVideoRef} muted playsInline style={{ display: 'none' }} />
+            </div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8, minWidth: 0 }}>
+              <div style={{ fontWeight: 600 }}>摄像头圆形预览（所见即所得）</div>
+              <div style={{ color: 'var(--muted)', fontSize: 12, lineHeight: 1.6 }}>
+                调整坐姿让脸位于圆圈中央——成品画中画就是这个构图。录制画面与预览共用同一摄像头，美颜参数会保存到成品。
+              </div>
+              <label className="toggle-row" style={{ gap: 6 }}>
+                <input
+                  type="checkbox"
+                  checked={beauty.enabled}
+                  onChange={(e) => setBeauty((b) => ({ ...b, enabled: e.target.checked }))}
+                />{' '}
+                实时美颜
+              </label>
+              {beauty.enabled && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
+                  <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    磨皮 <input type="range" min={0} max={100} value={beauty.smooth}
+                      onChange={(e) => setBeauty((b) => ({ ...b, smooth: +e.target.value }))} style={{ flex: 1 }} />
+                    <span style={{ width: 28, fontVariantNumeric: 'tabular-nums' }}>{beauty.smooth}</span>
+                  </label>
+                  <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    美白 <input type="range" min={0} max={100} value={beauty.whitening}
+                      onChange={(e) => setBeauty((b) => ({ ...b, whitening: +e.target.value }))} style={{ flex: 1 }} />
+                    <span style={{ width: 28, fontVariantNumeric: 'tabular-nums' }}>{beauty.whitening}</span>
+                  </label>
+                  <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    提亮 <input type="range" min={0} max={100} value={beauty.brighten}
+                      onChange={(e) => setBeauty((b) => ({ ...b, brighten: +e.target.value }))} style={{ flex: 1 }} />
+                    <span style={{ width: 28, fontVariantNumeric: 'tabular-nums' }}>{beauty.brighten}</span>
+                  </label>
+                </div>
+              )}
+            </div>
+          </div>
         </div>
       )}
       <div className="record-controls card">
