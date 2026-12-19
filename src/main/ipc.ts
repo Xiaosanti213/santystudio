@@ -82,17 +82,25 @@ export function registerIpcHandlers(): void {
   loadSettings()
 
   ipcMain.handle('sources:get', async () => {
-    const sources = await desktopCapturer.getSources({
-      types: ['screen', 'window'],
-      thumbnailSize: { width: 320, height: 200 },
-      fetchWindowIcons: true
-    })
-    return sources.map((s) => ({
-      id: s.id,
-      name: s.name,
-      thumbnail: s.thumbnail.toDataURL(),
-      bounds: boundsForSource(s)
-    }))
+    try {
+      const sources = await desktopCapturer.getSources({
+        types: ['screen', 'window'],
+        thumbnailSize: { width: 320, height: 200 },
+        fetchWindowIcons: true
+      })
+      return sources.map((s) => ({
+        id: s.id,
+        name: s.name,
+        thumbnail: s.thumbnail.toDataURL(),
+        bounds: boundsForSource(s)
+      }))
+    } catch (e) {
+      // macOS 未授权「屏幕录制」时 desktopCapturer.getSources 会抛
+      // "Failed to get sources"。不要把这个原始异常抛给渲染层（旧版会在页面
+      // 底部显示一串红色英文 Error）；返回空列表，由录制前检查引导用户授权。
+      console.warn('[sources:get] desktopCapturer failed (screen recording permission?):', e)
+      return []
+    }
   })
 
   ipcMain.handle('record:start', (_e, options: RecordOptions) => {

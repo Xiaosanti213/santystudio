@@ -128,6 +128,10 @@ export function buildWizardReport(i: WizardReportInput): WizardReport {
   if (isMac) {
     if (probe.blackholeInstalled)
       rows.push(levelRow('blackhole', 'BlackHole 虚拟音频', 'ok', '已安装'))
+    else if (!i.systemAudioOn)
+      // 没开系统声音就不该把 BlackHole 报成错误，否则检查清单一直挂着
+      // 「终端安装」按钮和一条假 error，用户以为必须先装驱动才能录制。
+      rows.push(levelRow('blackhole', 'BlackHole 虚拟音频', 'info', '未启用系统声音，暂不需要'))
     else
       rows.push(
         levelRow(

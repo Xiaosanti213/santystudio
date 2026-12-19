@@ -90,6 +90,9 @@ export function blendBeautyPixels(
 
   const out = new Uint8ClampedArray(base.length)
   const strength = 0.9
+  // 磨皮强度：导出侧 hqdn3d 的降噪量由 cfg.smooth 决定，预览必须同步，
+  // 否则滑块在预览里完全无效（之前固定 0.9 + 固定 blur(2px)），所见非所得。
+  const smoothAmt = Math.max(0, Math.min(1, cfg.smooth / 100))
   for (let i = 0; i < n; i++) {
     const o = i * 4
     const a = feathered[i]
@@ -100,7 +103,12 @@ export function blendBeautyPixels(
       out[o + 2] = base[o + 2]
       continue
     }
-    const adj = eqAdjust(smooth[o], smooth[o + 1], smooth[o + 2], cfg)
+    const adj = eqAdjust(
+      base[o] + (smooth[o] - base[o]) * smoothAmt,
+      base[o + 1] + (smooth[o + 1] - base[o + 1]) * smoothAmt,
+      base[o + 2] + (smooth[o + 2] - base[o + 2]) * smoothAmt,
+      cfg
+    )
     const t = a * strength
     out[o] = base[o] + (adj.r - base[o]) * t
     out[o + 1] = base[o + 1] + (adj.g - base[o + 1]) * t

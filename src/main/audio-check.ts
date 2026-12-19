@@ -1,5 +1,6 @@
 import { shell, systemPreferences } from 'electron'
 import { spawn, spawnSync } from 'child_process'
+import { resolveBrewPath } from '../shared/brew-path'
 import { freeBytesOn } from './paths'
 import type {
   AudioProbeResult,
@@ -27,19 +28,10 @@ function mediaStatus(kind: PermissionKind): MediaPermission {
   }
 }
 
-function hasBrew(): boolean {
+function blackholeInstalled(brew: string | null): boolean {
+  if (!brew) return false
   try {
-    const r = spawnSync('brew', ['--prefix'], { stdio: 'pipe' })
-    return r.status === 0
-  } catch {
-    return false
-  }
-}
-
-function blackholeInstalled(): boolean {
-  try {
-    const r = spawnSync('brew', ['list', 'blackhole-2ch'], { stdio: 'pipe' })
-    return r.status === 0
+    return spawnSync(brew, ['list', 'blackhole-2ch'], { stdio: 'pipe' }).status === 0
   } catch {
     return false
   }
@@ -61,8 +53,9 @@ export function checkAudioSetup(recordingsDir?: string): AudioProbeResult {
   } else {
     screenPermission = 'not-applicable'
   }
-  const brewAvailable = isMac ? hasBrew() : false
-  const blackholeInstalledFlag = isMac ? blackholeInstalled() : false
+  const brew = isMac ? resolveBrewPath() : null
+  const brewAvailable = brew !== null
+  const blackholeInstalledFlag = isMac ? blackholeInstalled(brew) : false
   const diskFreeBytes = recordingsDir ? freeBytesOn(recordingsDir) : null
   return {
     platform,
@@ -112,8 +105,9 @@ export function openPrivacySettings(kind: PermissionKind): Promise<boolean> {
 export function installBlackHole(): Promise<boolean> {
   if (process.platform !== 'darwin') return Promise.resolve(false)
   return new Promise((resolve) => {
-    const script =
-      'tell application "Terminal" to do script "brew install blackhole-2ch && echo ✅ BlackHole 安装完成，请回到 SantyStudio 点「重新检测」"'
+    // Terminal 是登录 shell，通常能找到 brew；但仍用绝对路径最稳。
+    const brew = resolveBrewPath() ?? 'brew'
+    const script = `tell application "Terminal" to do script "${brew} install blackhole-2ch && echo ✅ BlackHole 安装完成，请回到 SantyStudio 点「重新检测」"`
     const child = spawn('osascript', ['-e', script], { stdio: 'ignore' })
     child.on('error', () => resolve(false))
     child.on('close', (code) => resolve(code === 0))

@@ -64,6 +64,18 @@ test('blendBeautyPixels leaves far non-skin pixels untouched, feathers edges, al
   for (let i = 3; i < out.length; i += 4) assert.equal(out[i], 255)
 })
 
+test('blendBeautyPixels honours cfg.smooth (preview matches export hqdn3d)', () => {
+  const w = 1
+  const h = 1
+  const base = new Uint8ClampedArray([200, 150, 120, 255])
+  const smooth = new Uint8ClampedArray([230, 190, 160, 255])
+  const mk = (s: number): BeautyConfig => ({ enabled: true, target: 'all', smooth: s, whitening: 0, brighten: 0 })
+  const low = blendBeautyPixels(base, smooth, mk(0), w, h)
+  const high = blendBeautyPixels(base, smooth, mk(100), w, h)
+  assert.ok(high[0] > low[0], 'stronger smooth moves skin toward the smoothed layer')
+  assert.ok(high[1] >= low[1] && high[2] >= low[2])
+})
+
 test('buildBeautyGraphLines emits a maskedmerge skin-mask graph ending at the output label', () => {
   const lines = buildBeautyGraphLines('in', 'out', cfg, 't')
   assert.ok(lines.length >= 6)

@@ -4,6 +4,7 @@ import { createWriteStream, existsSync, mkdirSync, renameSync, rmSync, statSync 
 import { dirname, join } from 'path'
 import { spawn, execSync } from 'child_process'
 import { modelsDir } from './paths'
+import { resolveBrewPath } from '../shared/brew-path'
 import { loadSettings, saveSettings } from './settings'
 import {
   assessWhisperSetup,
@@ -35,15 +36,17 @@ function which(bin: string): string | null {
 }
 
 function brewPrefix(): string | null {
+  const brew = resolveBrewPath()
+  if (!brew) return null
   try {
-    return execSync('brew --prefix', { encoding: 'utf8' }).trim()
+    return execSync(`${brew} --prefix`, { encoding: 'utf8' }).trim()
   } catch {
     return null
   }
 }
 
 function hasBrew(): boolean {
-  return !!brewPrefix()
+  return resolveBrewPath() !== null
 }
 
 function safeSize(p: string): number {
@@ -197,7 +200,7 @@ export async function installWhisperBin(): Promise<WhisperInstallResult> {
     }
   }
   const ok = await new Promise<boolean>((resolve) => {
-    const proc = spawn('brew', ['install', 'whisper-cpp'], { stdio: 'inherit' })
+    const proc = spawn(resolveBrewPath() ?? 'brew', ['install', 'whisper-cpp'], { stdio: 'inherit' })
     proc.on('error', () => resolve(false))
     proc.on('close', (code) => resolve(code === 0))
   })

@@ -138,9 +138,21 @@ export default function Recorder(): JSX.Element {
   const meterRafRef = useRef<number | null>(null)
   const meterMicRef = useRef<{ stream: MediaStream; analyser: AnalyserNode } | null>(null)
   const meterSysRef = useRef<{ stream: MediaStream; analyser: AnalyserNode } | null>(null)
+  const [sourcesBusy, setSourcesBusy] = useState(false)
+
+  // 屏幕录制权限未授权时 main 侧返回空列表；不再把原始异常塞进 err，
+  // 由下方的空态卡片给出可操作的授权/重试入口。
+  const loadSources = useCallback((): void => {
+    setSourcesBusy(true)
+    void window.api
+      .getSources()
+      .then(setSources)
+      .catch(() => setSources([]))
+      .finally(() => setSourcesBusy(false))
+  }, [])
 
   useEffect(() => {
-    window.api.getSources().then(setSources).catch((e) => setErr(String(e)))
+    void loadSources()
     window.api
       .globalHookAvailable()
       .then(setHookOk)
@@ -220,7 +232,9 @@ export default function Recorder(): JSX.Element {
       octx.drawImage(source, 0, 0, w, h)
       try {
         const base = octx.getImageData(0, 0, w, h)
-        sctx.filter = 'blur(2px) brightness(1.05) saturate(1.08) contrast(1.05)'
+        // 磨皮滑块驱动模糊半径；美白/提亮交给 blendBeautyPixels 的 eqAdjust，
+        // 与编辑器预览 / 导出保持一致，避免所见非所得。
+        sctx.filter = `blur(${((cfg.smooth / 100) * 3).toFixed(2)}px)`
         sctx.drawImage(source, 0, 0, w, h)
         sctx.filter = 'none'
         const smoothData = sctx.getImageData(0, 0, w, h)
@@ -348,7 +362,7 @@ export default function Recorder(): JSX.Element {
       offCrit()
       window.clearInterval(t)
     }
-  }, [setView])
+  }, [setView, loadSources])
 
   const recheckProbe = useCallback(async (): Promise<void> => {
     setProbeBusy(true)
@@ -358,12 +372,14 @@ export default function Recorder(): JSX.Element {
       setProbe(p)
       const list = await navigator.mediaDevices?.enumerateDevices()
       if (list) setDevices(list.filter((d) => d.kind === 'audioinput'))
+      // 授权状态变化后顺带刷新屏幕/窗口列表（权限生效通常需要重启应用）。
+      loadSources()
     } catch {
       /* main not ready / probe failed */
     } finally {
       setProbeBusy(false)
     }
-  }, [])
+  }, [loadSources])
 
   const requestMic = useCallback((): void => {
     window.api.askPermission('microphone').then(() => void recheckProbe())
@@ -1424,6 +1440,27 @@ export default function Recorder(): JSX.Element {
               <span style={{ color: 'var(--muted)' }}>源尺寸：{selectedSource.bounds.w}×{selectedSource.bounds.h}</span>
             </div>
           )}
+        </div>
+      )}
+
+      {!recording && sources.length === 0 && (
+        <div className="card" style={{ padding: 12, fontSize: 12, lineHeight: 1.8 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <b>没有可录制的屏幕/窗口</b>
+            <button className="btn" style={{ padding: '2px 8px', fontSize: 11 }} onClick={loadSources} disabled={sourcesBusy}>
+              {sourcesBusy ? '加载中…' : '重试加载'}
+            </button>
+            {probe?.platform === 'darwin' && probe.screenPermission !== 'granted' && (
+              <button className="btn" style={{ padding: '2px 8px', fontSize: 11 }} onClick={openScreenSettings}>
+                打开设置
+              </button>
+            )}
+          </div>
+          <div style={{ color: 'var(--muted)' }}>
+            {probe?.platform === 'darwin' && probe.screenPermission !== 'granted'
+              ? '通常是「屏幕录制」权限未授权：点「打开设置」授权后，必须完全退出并重新打开应用才会生效，然后点「重试加载」。'
+              : '若刚授权过屏幕录制，请完全退出并重新打开应用，再点「重试加载」。'}
+          </div>
         </div>
       )}
 
