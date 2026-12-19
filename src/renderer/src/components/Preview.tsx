@@ -118,16 +118,6 @@ interface DrawState {
 
 const RIPPLE_DUR = 0.55
 
-function aspectRatioValue(aspect: string): number {
-  switch (aspect) {
-    case '16:9': return 16 / 9
-    case '9:16': return 9 / 16
-    case '1:1': return 1
-    case '4:3': return 4 / 3
-    default: return 16 / 9
-  }
-}
-
 function clickRgb(btn?: string): string {
   if (btn === 'right') return '#ff3b30'
   if (btn === 'double') return '#ffd60a'
@@ -182,7 +172,9 @@ export default function Preview(props: Props): JSX.Element {
     annotationDraftType: props.annotationDraftType ?? 'box',
     selectedAnnotation: props.selectedAnnotation ?? null
   })
-  const lastSetRef = useRef(0)
+  // 手动 seek 后到 seek 完成前的抑制窗口：这段时间内忽略 timeupdate 回写，
+  // 否则 seek 尚未生效时用旧时间回写 store，会把播放头冲回原位置。
+  const seekSuppressRef = useRef(0)
   const propsRef = useRef(props)
   propsRef.current = props
   const syncMusicRef = useRef<() => void>(() => {})
@@ -357,9 +349,10 @@ export default function Preview(props: Props): JSX.Element {
   useEffect(() => {
     const v = mainRef.current
     if (!v) return
-    if (Math.abs(v.currentTime - props.currentTime) > 0.25 && Date.now() - lastSetRef.current > 200) {
-      lastSetRef.current = Date.now()
-      v.currentTime = props.currentTime
+    // 只按时间差判断，不再用 200ms 节流——节流会吞掉用户的连续/快速点击 seek。
+    if (Math.abs(v.currentTime - props.currentTime) > 0.08) {
+      seekSuppressRef.current = Date.now() + 800
+      try { v.currentTime = props.currentTime } catch { /* not seekable yet */ }
     }
   }, [props.currentTime])
 
@@ -1405,17 +1398,15 @@ export default function Preview(props: Props): JSX.Element {
     }
   }, [])
 
-  const bgActive = props.background.enabled && props.background.aspect !== 'original'
-  const videoAspect = props.width / props.height || 16 / 9
-  const canvasAspect = bgActive ? aspectRatioValue(props.background.aspect) : videoAspect
-
+  // 预览舞台铺满可用容器：canvas 绘制循环内部已按 videoAspect 做 letterbox 居中，
+  // 不再用 aspectRatio 撑高（否则高比例视频会溢出被时间轴遮挡/裁切）。
   return (
     <div
       ref={containerRef}
       className="preview-stage"
       style={{
         width: '100%',
-        aspectRatio: String(canvasAspect),
+        height: '100%',
         background: '#000',
         position: 'relative',
         overflow: 'hidden',
@@ -1428,7 +1419,6 @@ export default function Preview(props: Props): JSX.Element {
           if (props.editingMasks || props.editingAnnotations) return
           const v = mainRef.current
           if (!v) return
-          lastSetRef.current = Date.now()
           if (v.paused) v.play().catch(() => {})
           else v.pause()
         }}
@@ -1442,7 +1432,12 @@ export default function Preview(props: Props): JSX.Element {
           durRef.current = e.currentTarget.duration
           props.onDuration(e.currentTarget.duration)
         }}
-        onTimeUpdate={(e) => props.onTimeUpdate(e.currentTarget.currentTime)}
+        onSeeked={() => { seekSuppressRef.current = 0 }}
+        onTimeUpdate={(e) => {
+          // seek 抑制窗口内不回写，避免旧帧时间把刚设置的播放头冲回去。
+          if (Date.now() < seekSuppressRef.current) return
+          props.onTimeUpdate(e.currentTarget.currentTime)
+        }}
         onError={() => props.onVideoError?.()}
         style={{ display: 'none' }}
       />
