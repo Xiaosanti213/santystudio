@@ -135,7 +135,7 @@ export default function Home(): JSX.Element {
     <div className="home">
       <div className="hero">
         <h1>录制 · 剪辑 · 本地 AI 字幕</h1>
-        <p>对标 Oil Studio / Screen Studio —— 录屏自动聚焦、逐字剪辑、本机 Whisper 字幕，全流程本地处理。</p>
+        <p>录屏自动聚焦、逐字剪辑、本机 Whisper 字幕，全流程本地处理。</p>
       </div>
       <div className="actions">
         <button className="btn primary" onClick={() => setView('recorder')}>● 开始录制</button>

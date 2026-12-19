@@ -1,5 +1,5 @@
 // Cursor spotlight — a soft, gently breathing glow that follows the cursor to
-// draw the viewer's eye (a Screen Studio signature effect). Implemented as a
+// draw the viewer's eye. Implemented as a
 // stack of concentric circles with a Gaussian alpha falloff so the SAME pure
 // function drives both the Canvas preview and the burned-in ASS export → the
 // glow is pixel-identical in preview and export (WYSIWYG).

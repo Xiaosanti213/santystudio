@@ -1,7 +1,7 @@
 {
   "name": "santystudio",
   "version": "0.1.0",
-  "description": "AI-friendly screen recording & video editing studio (Oil Studio / Screen Studio alternative), native on Apple Silicon M2.",
+  "description": "AI-friendly screen recording & video editing studio, native cross-platform and runs natively on Apple Silicon.",
   "main": "./out/main/index.js",
   "author": "santystudio",
   "license": "MIT",

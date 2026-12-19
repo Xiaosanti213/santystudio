@@ -1,6 +1,6 @@
 # SantyStudio
 
-AI-friendly 屏幕录制与视频剪辑工作室，对标 Oil Studio / Screen Studio，原生跨平台（macOS / Windows / Linux），在 Apple Silicon 上原生 arm64 运行。
+AI-friendly 屏幕录制与视频剪辑工作室，原生跨平台（macOS / Windows / Linux），在 Apple Silicon 上原生 arm64 运行。
 
 > 一句话：录屏 → 自动字幕 → AI 章节 → 一键剪辑 → 导出成片，全流程本地化。
 
