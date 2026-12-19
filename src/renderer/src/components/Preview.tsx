@@ -176,6 +176,9 @@ export default function Preview(props: Props): JSX.Element {
   // 手动 seek 后到 seek 完成前的抑制窗口：这段时间内忽略 timeupdate 回写，
   // 否则 seek 尚未生效时用旧时间回写 store，会把播放头冲回原位置。
   const seekSuppressRef = useRef(0)
+  // 区分「跳转」与正常播放推进：只有跳转/暂停态才强制对齐摄像头，
+  // 播放中只在漂移超过 1 秒时才纠正，避免每次 timeupdate 都 seek 导致闪帧。
+  const lastPlayheadRef = useRef(props.currentTime)
   const propsRef = useRef(props)
   propsRef.current = props
   const syncMusicRef = useRef<() => void>(() => {})
@@ -223,6 +226,10 @@ export default function Preview(props: Props): JSX.Element {
   const annDraftRef = useRef<{ x: number; y: number; w: number; h: number } | null>(null)
   const beautyBaseRef = useRef<HTMLCanvasElement | null>(null)
   const beautySmoothRef = useRef<HTMLCanvasElement | null>(null)
+  // 主画面与摄像头必须使用独立的离屏 canvas：之前共用 beautyBaseRef，
+  // 主画面的缓存帧会被摄像头美颜覆盖，回放时表现为画面/头像闪一下。
+  const camBeautyBaseRef = useRef<HTMLCanvasElement | null>(null)
+  const camBeautySmoothRef = useRef<HTMLCanvasElement | null>(null)
   const mbBufRef = useRef<HTMLCanvasElement[]>([])
   const mbIdxRef = useRef(0)
   const beautyCacheRef = useRef<{ time: number; cfg: BeautyConfig; canvas: HTMLCanvasElement | null } | null>(null)
@@ -362,11 +369,19 @@ export default function Preview(props: Props): JSX.Element {
   // camera-aligned.mp4 已在录制时与主屏时间轴对齐，直接用 currentTime。
   useEffect(() => {
     const c = camRef.current
+    const jump = Math.abs(props.currentTime - lastPlayheadRef.current)
+    lastPlayheadRef.current = props.currentTime
     if (!c || !props.cameraSrc) return
-    if (Math.abs(c.currentTime - props.currentTime) > 0.25) {
+    const diff = Math.abs(c.currentTime - props.currentTime)
+    if (jump > 0.5 || !props.playing) {
+      if (diff > 0.1) {
+        try { c.currentTime = props.currentTime } catch { /* not seekable yet */ }
+      }
+    } else if (diff > 1) {
+      // 正常播放中只纠正明显漂移，避免反复 seek 造成画中画一闪一闪。
       try { c.currentTime = props.currentTime } catch { /* not seekable yet */ }
     }
-  }, [props.currentTime, props.cameraSrc])
+  }, [props.currentTime, props.cameraSrc, props.playing])
 
   // Reposition background music whenever the playhead moves or the clip set
   // changes (which remaps source→edited coordinates). Intentionally separate
@@ -471,12 +486,15 @@ export default function Preview(props: Props): JSX.Element {
     source: CanvasImageSource & { width: number; height: number },
     w: number,
     h: number,
-    cfg: BeautyConfig
+    cfg: BeautyConfig,
+    slot: 'main' | 'camera' = 'main'
   ): HTMLCanvasElement | null => {
-    const out = beautyBaseRef.current ?? document.createElement('canvas')
-    beautyBaseRef.current = out
-    const smoothed = beautySmoothRef.current ?? document.createElement('canvas')
-    beautySmoothRef.current = smoothed
+    const baseRef = slot === 'camera' ? camBeautyBaseRef : beautyBaseRef
+    const smoothRef = slot === 'camera' ? camBeautySmoothRef : beautySmoothRef
+    const out = baseRef.current ?? document.createElement('canvas')
+    baseRef.current = out
+    const smoothed = smoothRef.current ?? document.createElement('canvas')
+    smoothRef.current = smoothed
     if (out.width !== w) out.width = w
     if (out.height !== h) out.height = h
     if (smoothed.width !== w) smoothed.width = w
@@ -1003,7 +1021,7 @@ export default function Preview(props: Props): JSX.Element {
         const ch2 = cw2 / cAspect
         let camImg: CanvasImageSource = cam
         if (s.beauty.enabled) {
-          const bc = renderBeautyFrame(cam, Math.round(cw2), Math.round(ch2), s.beauty)
+          const bc = renderBeautyFrame(cam, Math.round(cw2), Math.round(ch2), s.beauty, 'camera')
           if (bc) camImg = bc
         }
         ctx.drawImage(camImg, px + (pip - cw2) / 2, py + (pip - ch2) / 2, cw2, ch2)
@@ -1459,9 +1477,14 @@ export default function Preview(props: Props): JSX.Element {
           playsInline
           preload="auto"
           onLoadedData={(e) => {
-            // 首帧解码后立刻对齐播放头，让暂停状态下画中画也能显示当前画面。
+            // 首帧解码后对齐播放头，让暂停状态下画中画也能显示当前画面。
+            // 播放中不再重复 seek：跳转后的多次 loadeddata 会把摄像头反复拉回，
+            // 表现为头像一跳一跳。播放中的对齐交给上面的漂移纠正逻辑。
             const c = e.currentTarget
-            try { c.currentTime = props.currentTime } catch { /* not seekable yet */ }
+            const p = propsRef.current
+            if (!p.playing && Math.abs(c.currentTime - p.currentTime) > 0.1) {
+              try { c.currentTime = p.currentTime } catch { /* not seekable yet */ }
+            }
           }}
           style={{ display: 'none' }}
         />
