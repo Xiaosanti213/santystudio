@@ -53,37 +53,40 @@ export function beautyMaskExpr(): string {
   return `255*max(0,min(1,(${outer}-sqrt((X-W/2)^2+(Y-H/2)^2)/(0.5*min(W,H)))/${span}))`
 }
 
-// Mirrors ffmpeg eq=brightness:saturation:gamma:contrast applied on the smoothed layer.
-export function eqAdjust(r: number, g: number, b: number, cfg: BeautyConfig): { r: number; g: number; b: number } {
-  const luma = (cfg.brighten / 100) * 0.25
-  const sat = 1 - (cfg.whitening / 100) * 0.35
-  const gamma = 1 + (cfg.whitening / 100) * 0.12
-  const contrast = 1.05
-
-  let nr = (r - 128) * contrast + 128
-  let ng = (g - 128) * contrast + 128
-  let nb = (b - 128) * contrast + 128
-
-  const gray = 0.299 * nr + 0.587 * ng + 0.114 * nb
-  nr = gray + (nr - gray) * sat
-  ng = gray + (ng - gray) * sat
-  nb = gray + (nb - gray) * sat
-
-  const inv = 1 / gamma
-  nr = 255 * Math.pow(nr / 255, inv)
-  ng = 255 * Math.pow(ng / 255, inv)
-  nb = 255 * Math.pow(nb / 255, inv)
-
-  nr += luma * 255
-  ng += luma * 255
-  nb += luma * 255
-
-  return { r: clamp(nr), g: clamp(ng), b: clamp(nb) }
+function unit(value: number): number {
+  return Math.max(0, Math.min(1, value / 100))
 }
 
-// Blends the smoothed+eq-adjusted layer over the base with the continuous
-// radial weight. No per-pixel colour classification, so there are no hard
-// edges or isolated specks in the background.
+export function beautyBlurRadius(cfg: BeautyConfig): number {
+  return unit(cfg.smooth) > 0 ? 1.5 : 0
+}
+
+function beautyColorParams(cfg: BeautyConfig): { saturation: number; lift: number } {
+  const white = unit(cfg.whitening)
+  return { saturation: 1 - white * 0.08, lift: white * 0.1 + unit(cfg.brighten) * 0.3 }
+}
+
+function colorAdjust(r: number, g: number, b: number, saturation: number, lift: number): { r: number; g: number; b: number } {
+  const gray = 0.299 * r + 0.587 * g + 0.114 * b
+  const adjust = (v: number): number => {
+    const color = gray + (v - gray) * saturation
+    return clamp(color + (color * (255 - color) / 255) * lift)
+  }
+  return { r: adjust(r), g: adjust(g), b: adjust(b) }
+}
+
+export function eqAdjust(r: number, g: number, b: number, cfg: BeautyConfig): { r: number; g: number; b: number } {
+  const { saturation, lift } = beautyColorParams(cfg)
+  return colorAdjust(r, g, b, saturation, lift)
+}
+
+const EDGE_THRESHOLD = 32
+
+function smoothChannel(base: number, blurred: number, strength: number): number {
+  const difference = blurred - base
+  return base + difference * strength * Math.max(0, 1 - Math.abs(difference) / EDGE_THRESHOLD)
+}
+
 export function blendBeautyPixels(
   base: Uint8ClampedArray,
   smooth: Uint8ClampedArray,
@@ -92,8 +95,8 @@ export function blendBeautyPixels(
   h: number
 ): Uint8ClampedArray {
   const out = new Uint8ClampedArray(base.length)
-  // 磨皮强度：导出侧 hqdn3d 的降噪量由 cfg.smooth 决定，预览必须同步。
-  const smoothAmt = Math.max(0, Math.min(1, cfg.smooth / 100))
+  const smoothAmt = unit(cfg.smooth)
+  const { saturation, lift } = beautyColorParams(cfg)
   for (let y = 0; y < h; y++) {
     for (let x = 0; x < w; x++) {
       const o = (y * w + x) * 4
@@ -105,11 +108,12 @@ export function blendBeautyPixels(
         out[o + 2] = base[o + 2]
         continue
       }
-      const adj = eqAdjust(
-        base[o] + (smooth[o] - base[o]) * smoothAmt,
-        base[o + 1] + (smooth[o + 1] - base[o + 1]) * smoothAmt,
-        base[o + 2] + (smooth[o + 2] - base[o + 2]) * smoothAmt,
-        cfg
+      const adj = colorAdjust(
+        smoothChannel(base[o], smooth[o], smoothAmt),
+        smoothChannel(base[o + 1], smooth[o + 1], smoothAmt),
+        smoothChannel(base[o + 2], smooth[o + 2], smoothAmt),
+        saturation,
+        lift
       )
       out[o] = base[o] + (adj.r - base[o]) * weight
       out[o + 1] = base[o + 1] + (adj.g - base[o + 1]) * weight
@@ -128,19 +132,37 @@ export function buildBeautyGraphLines(
   w: number,
   h: number
 ): string[] {
-  const denoise = (cfg.smooth / 100) * 6
-  const luma = (cfg.brighten / 100) * 0.25
-  const sat = 1 - (cfg.whitening / 100) * 0.35
-  const gamma = 1 + (cfg.whitening / 100) * 0.12
+  const strength = unit(cfg.smooth)
+  const { saturation, lift } = beautyColorParams(cfg)
+  if (strength === 0 && saturation === 1 && lift === 0) return [`[${input}]null[${output}];`]
 
-  const beaut: string[] = []
-  if (denoise > 0.1) beaut.push(`hqdn3d=${denoise.toFixed(2)}`)
-  beaut.push(`eq=brightness=${luma.toFixed(3)}:saturation=${sat.toFixed(3)}:gamma=${gamma.toFixed(3)}:contrast=1.05`)
-
-  return [
-    `[${input}]split=2[${tag}base][${tag}in];`,
-    `[${tag}in]${beaut.join(',')}[${tag}proc];`,
-    `color=c=black:s=${w}x${h}:r=1:d=1,format=gray,geq=lum='${beautyMaskExpr()}':cb=128:cr=128[${tag}mask];`,
-    `[${tag}base][${tag}proc][${tag}mask]maskedmerge[${output}];`
-  ]
+  const lines = [`[${input}]format=gbrp,split=2[${tag}base][${tag}in];`]
+  let processed = `${tag}in`
+  if (strength > 0) {
+    const expr = `A+(B-A)*${strength.toFixed(4)}*max(0,1-abs(B-A)/${EDGE_THRESHOLD})`
+    lines.push(`[${processed}]split=2[${tag}sharp][${tag}blurin];`)
+    lines.push(`[${tag}blurin]gblur=sigma=${beautyBlurRadius(cfg).toFixed(2)}[${tag}blur];`)
+    lines.push(`[${tag}sharp][${tag}blur]blend=all_expr='${expr}'[${tag}smooth];`)
+    processed = `${tag}smooth`
+  }
+  if (saturation < 1 || lift > 0) {
+    const inv = 1 - saturation
+    const matrix = [
+      `rr=${(saturation + inv * 0.299).toFixed(6)}`,
+      `rg=${(inv * 0.587).toFixed(6)}`,
+      `rb=${(inv * 0.114).toFixed(6)}`,
+      `gr=${(inv * 0.299).toFixed(6)}`,
+      `gg=${(saturation + inv * 0.587).toFixed(6)}`,
+      `gb=${(inv * 0.114).toFixed(6)}`,
+      `br=${(inv * 0.299).toFixed(6)}`,
+      `bg=${(inv * 0.587).toFixed(6)}`,
+      `bb=${(saturation + inv * 0.114).toFixed(6)}`
+    ].join(':')
+    const curve = `val+val*(255-val)/255*${lift.toFixed(4)}`
+    lines.push(`[${processed}]colorchannelmixer=${matrix},lutrgb=r='${curve}':g='${curve}':b='${curve}'[${tag}color];`)
+    processed = `${tag}color`
+  }
+  lines.push(`color=c=black:s=${w}x${h}:r=1:d=1,format=gray,geq=lum='${beautyMaskExpr()}':cb=128:cr=128[${tag}mask];`)
+  lines.push(`[${tag}base][${processed}][${tag}mask]maskedmerge[${output}];`)
+  return lines
 }

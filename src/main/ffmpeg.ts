@@ -1011,7 +1011,7 @@ export async function exportVideo(
   if (pipOn) {
     const pipH = Math.round(canvasH * options.camera.size)
     const pipW = Math.round(pipH)
-    graph.push(`[1:v]scale=${pipW}:${pipH}[cam_s];`)
+    graph.push(`[1:v]scale=${pipW}:${pipH}:force_original_aspect_ratio=increase,crop=${pipW}:${pipH}:exact=1[cam_s];`)
     if (options.beauty.enabled) {
       graph.push(...buildBeautyGraphLines('cam_s', 'cam_b', options.beauty, 'c', pipW, pipH))
       graph.push(`[cam_b]${pipAlpha(options.camera.shape)}[cam];`)

@@ -1157,6 +1157,7 @@ export default function Editor(): JSX.Element {
             </div>
             {beauty.enabled && (
               <>
+                <p style={{ color: 'var(--muted)', fontSize: 11 }}>轻量美颜不识别人脸，中心区域及背景均可能受影响；预览与导出可能略有差异。</p>
                 <div className="toggle-row" style={{ marginBottom: 8 }}>
                   <span>作用范围</span>
                   <select

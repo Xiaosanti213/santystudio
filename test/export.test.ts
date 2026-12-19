@@ -317,6 +317,25 @@ test('export with a camera PiP (round) + beauty on camera does not fail', { time
   assert.ok(statSync(out).size > 0, 'output file should be non-empty')
 })
 
+test('camera beauty export uses the same centred cover crop as preview', { timeout: 180000 }, async () => {
+  const camera = join(dir, 'camera-cover.mp4')
+  runFfmpeg([
+    '-f', 'lavfi', '-i', 'color=c=blue:duration=1:size=160x120:rate=30',
+    '-vf', 'drawbox=x=0:y=0:w=20:h=120:color=red:t=fill,drawbox=x=140:y=0:w=20:h=120:color=red:t=fill',
+    '-pix_fmt', 'yuv420p', '-y', camera
+  ])
+  const out = join(dir, 'camera-cover-output.mp4')
+  const meta = { ...makeMeta(), videoPath: solidInput, cameraPath: camera }
+  const opts = {
+    ...makeOptions(out),
+    camera: { ...defaultCamera(), enabled: true, shape: 'square' as const, size: 0.5, position: 'tl' as const, margin: 0 },
+    beauty: { ...defaultBeauty(), enabled: true }
+  }
+  await exportVideo(meta, opts)
+  const [r, , b] = pixelAt(decodeFrameRgb(out, 0.3, 320, 240), 320, 8, 60)
+  assert.ok(b > r + 60, `expected blue after centred crop, got red=${r} blue=${b}`)
+})
+
 test('export with beauty on the whole frame does not fail', { timeout: 180000 }, async () => {
   const out = join(dir, 'out-beauty-all.mp4')
   const opts = {

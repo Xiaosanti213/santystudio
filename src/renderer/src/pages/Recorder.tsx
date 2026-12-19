@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useStore } from '../store/useStore'
 import type { BeautyConfig, KeyPrivacyMode, ProjectMeta, SourceBounds } from '../../../shared/types'
-import { blendBeautyPixels } from '../../../shared/beauty'
+import { beautyBlurRadius, blendBeautyPixels } from '../../../shared/beauty'
 import { defaultBeauty } from '../../../shared/defaults'
 import {
   createPauseState,
@@ -232,9 +232,7 @@ export default function Recorder(): JSX.Element {
       octx.drawImage(source, 0, 0, w, h)
       try {
         const base = octx.getImageData(0, 0, w, h)
-        // 磨皮滑块驱动模糊半径；美白/提亮交给 blendBeautyPixels 的 eqAdjust，
-        // 与编辑器预览 / 导出保持一致，避免所见非所得。
-        sctx.filter = `blur(${((cfg.smooth / 100) * 3).toFixed(2)}px)`
+        sctx.filter = `blur(${beautyBlurRadius(cfg)}px)`
         sctx.drawImage(source, 0, 0, w, h)
         sctx.filter = 'none'
         const smoothData = sctx.getImageData(0, 0, w, h)
@@ -1042,7 +1040,7 @@ export default function Recorder(): JSX.Element {
               <video ref={previewVideoRef} muted playsInline style={{ display: 'none' }} />
             </div>
             <div style={{ display: 'flex', flexDirection: 'column', gap: 8, minWidth: 0 }}>
-              <div style={{ fontWeight: 600 }}>摄像头圆形预览（所见即所得）</div>
+              <div style={{ fontWeight: 600 }}>摄像头圆形预览</div>
               <div style={{ color: 'var(--muted)', fontSize: 12, lineHeight: 1.6 }}>
                 调整坐姿让脸位于圆圈中央——成品画中画就是这个构图。录制画面与预览共用同一摄像头，美颜参数会保存到成品。
               </div>
@@ -1056,6 +1054,7 @@ export default function Recorder(): JSX.Element {
               </label>
               {beauty.enabled && (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
+                  <span style={{ color: 'var(--muted)' }}>轻量美颜不识别人脸，中心区域及背景均可能受影响；预览与导出可能略有差异。</span>
                   <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                     磨皮 <input type="range" min={0} max={100} value={beauty.smooth}
                       onChange={(e) => setBeauty((b) => ({ ...b, smooth: +e.target.value }))} style={{ flex: 1 }} />

@@ -1,5 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import ffmpegStatic from 'ffmpeg-static'
 import {
   isSkinRgb,
   eqAdjust,
@@ -75,14 +77,14 @@ test('blendBeautyPixels applies beauty by radial weight, not by colour classific
   for (let i = 3; i < out.length; i += 4) assert.equal(out[i], 255)
 })
 
-test('blendBeautyPixels honours cfg.smooth (preview matches export hqdn3d)', () => {
+test('smoothing reduces small variations while preserving high-contrast edges', () => {
   const w = 3
   const h = 3
   const base = new Uint8ClampedArray(w * h * 4)
   const smooth = new Uint8ClampedArray(w * h * 4)
   for (let i = 0; i < w * h; i++) {
     base.set([200, 150, 120, 255], i * 4)
-    smooth.set([230, 190, 160, 255], i * 4)
+    smooth.set([210, 160, 130, 255], i * 4)
   }
   const mk = (s: number): BeautyConfig => ({ enabled: true, target: 'all', smooth: s, whitening: 0, brighten: 0 })
   const low = blendBeautyPixels(base, smooth, mk(0), w, h)
@@ -90,6 +92,20 @@ test('blendBeautyPixels honours cfg.smooth (preview matches export hqdn3d)', () 
   const c = (1 * w + 1) * 4 // centre pixel has full mask weight
   assert.ok(high[c] > low[c], 'stronger smooth moves the frame toward the smoothed layer')
   assert.ok(high[c + 1] >= low[c + 1] && high[c + 2] >= low[c + 2])
+  smooth.set([255, 255, 255, 255], c)
+  const edge = blendBeautyPixels(base, smooth, mk(100), w, h)
+  assert.deepEqual(Array.from(edge.slice(c, c + 3)), Array.from(base.slice(c, c + 3)))
+})
+
+test('zero controls leave pixels unchanged and brightening preserves black and white', () => {
+  const neutral: BeautyConfig = { enabled: true, target: 'camera', smooth: 0, whitening: 0, brighten: 0 }
+  const original = new Uint8ClampedArray([40, 100, 220, 255])
+  assert.deepEqual(blendBeautyPixels(original, original, neutral, 1, 1), original)
+  assert.deepEqual(eqAdjust(0, 0, 0, { ...neutral, brighten: 100 }), { r: 0, g: 0, b: 0 })
+  assert.deepEqual(eqAdjust(255, 255, 255, { ...neutral, brighten: 100 }), { r: 255, g: 255, b: 255 })
+  const mid = eqAdjust(100, 100, 100, { ...neutral, brighten: 100 })
+  assert.ok(mid.r > 100 && mid.r < 130)
+  assert.deepEqual(buildBeautyGraphLines('in', 'out', neutral, 't', 1, 1), ['[in]null[out];'])
 })
 
 test('buildBeautyGraphLines emits a continuous radial geq mask into maskedmerge', () => {
@@ -109,4 +125,48 @@ test('buildBeautyGraphLines emits a continuous radial geq mask into maskedmerge'
   assert.ok(joined.includes(expr))
   // No binary chroma gate left in the export path.
   assert.doesNotMatch(joined, /extractplanes|between\(val/)
+})
+
+function renderBeauty(base: Uint8ClampedArray, w: number, h: number, cfg: BeautyConfig): Buffer {
+  const graph = buildBeautyGraphLines('0:v', 'out', cfg, 't', w, h).join('').replace(/;$/, '')
+  const result = spawnSync(ffmpegStatic || 'ffmpeg', [
+    '-hide_banner', '-loglevel', 'error', '-filter_complex_threads', '1',
+    '-f', 'rawvideo', '-pix_fmt', 'rgba', '-s', `${w}x${h}`, '-r', '1', '-i', 'pipe:0',
+    '-filter_complex', graph, '-map', '[out]', '-frames:v', '1',
+    '-f', 'rawvideo', '-pix_fmt', 'rgba', 'pipe:1'
+  ], { input: Buffer.from(base), windowsHide: true })
+  assert.equal(result.status, 0, result.stderr.toString())
+  return result.stdout
+}
+
+test('FFmpeg beauty colors approximately match preview on a uniform frame', () => {
+  const w = 32
+  const h = 32
+  const base = new Uint8ClampedArray(w * h * 4)
+  for (let i = 0; i < w * h; i++) base.set([180, 125, 95, 255], i * 4)
+  const preview = blendBeautyPixels(base, base, cfg, w, h)
+  const exported = renderBeauty(base, w, h, cfg)
+  for (const [x, y] of [[16, 16], [25, 16], [0, 0]]) {
+    const offset = (y * w + x) * 4
+    for (let c = 0; c < 3; c++) {
+      assert.ok(Math.abs(exported[offset + c] - preview[offset + c]) <= 6,
+        `pixel ${x},${y} channel ${c}: export ${exported[offset + c]}, preview ${preview[offset + c]}`)
+    }
+  }
+})
+
+test('FFmpeg smoothing reduces texture variation while retaining a strong edge', () => {
+  const w = 64
+  const h = 64
+  const base = new Uint8ClampedArray(w * h * 4)
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const value = (x < 32 ? 80 : 180) + (x % 2 ? 8 : -8)
+      base.set([value, value, value, 255], (y * w + x) * 4)
+    }
+  }
+  const exported = renderBeauty(base, w, h, { ...cfg, smooth: 100, whitening: 0, brighten: 0 })
+  const at = (data: Uint8Array | Uint8ClampedArray, x: number): number => data[(32 * w + x) * 4]
+  assert.ok(Math.abs(at(exported, 25) - at(exported, 26)) < Math.abs(at(base, 25) - at(base, 26)))
+  assert.ok(at(exported, 32) - at(exported, 31) > 70, 'strong edge remains distinct')
 })

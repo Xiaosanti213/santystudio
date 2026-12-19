@@ -12,7 +12,7 @@ import type {
   SubtitleSegment,
   SubtitleStyle
 } from '../../../shared/types'
-import { blendBeautyPixels } from '../../../shared/beauty'
+import { beautyBlurRadius, blendBeautyPixels } from '../../../shared/beauty'
 import { buildZoomKeyframes, sampleZoomAt, type ZoomKeyframe } from '../../../shared/zoom'
 import { MOTION_BLUR_WEIGHTS } from '../../../shared/motion-blur'
 import { clampSpeed } from '../../../shared/speed'
@@ -505,9 +505,7 @@ export default function Preview(props: Props): JSX.Element {
     octx.drawImage(source, 0, 0, w, h)
     try {
       const base = octx.getImageData(0, 0, w, h)
-      // 磨皮滑块驱动模糊半径；美白/提亮由 blendBeautyPixels 的 eqAdjust 处理，
-      // 这里不再叠加固定亮度/饱和度（会重复生效），与导出 hqdn3d+eq 对齐。
-      sctx.filter = `blur(${((cfg.smooth / 100) * 3).toFixed(2)}px)`
+      sctx.filter = `blur(${beautyBlurRadius(cfg)}px)`
       sctx.drawImage(source, 0, 0, w, h)
       sctx.filter = 'none'
       const smoothData = sctx.getImageData(0, 0, w, h)
