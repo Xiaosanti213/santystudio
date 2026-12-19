@@ -372,4 +372,6 @@ A：检查「设置」中的 API Key / Base URL / 模型，或确认环境变量
 
 ## 📄 License
 
-MIT
+本项目源码基于 [MIT](./LICENSE) 协议开源。
+
+> 打包分发时附带的 FFmpeg 二进制（`ffmpeg-static` 提供）为 GPLv3 构建（含 `--enable-gpl`，静态链接 libx264 / libx265 / libmp3lame 等）。本项目仅通过独立子进程调用 FFmpeg，不与之编译链接，属于 GPL 意义上的「mere aggregation」，其许可不传染本项目源码。分发应用二进制时，请保留 FFmpeg 及其 GPL 依赖的许可证声明。
