@@ -799,6 +799,7 @@ export default function Editor(): JSX.Element {
             currentTime={currentTime}
             playing={playing}
             onTimeUpdate={onTimeUpdate}
+            onPlayingChange={setPlaying}
             onDuration={(d) => setDuration(d || project.duration)}
             onVideoError={() => setVideoError(true)}
             width={project.width}

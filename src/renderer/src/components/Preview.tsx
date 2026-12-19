@@ -38,6 +38,7 @@ interface Props {
   currentTime: number
   playing: boolean
   onTimeUpdate: (t: number) => void
+  onPlayingChange?: (playing: boolean) => void
   onDuration: (d: number) => void
   onVideoError?: () => void
   width: number
@@ -1417,10 +1418,10 @@ export default function Preview(props: Props): JSX.Element {
         ref={canvasRef}
         onClick={() => {
           if (props.editingMasks || props.editingAnnotations) return
-          const v = mainRef.current
-          if (!v) return
-          if (v.paused) v.play().catch(() => {})
-          else v.pause()
+          // 播放状态以 Editor 的 props.playing 为唯一来源：之前这里直接调
+          // video.play()/pause()，画面会动但工具栏按钮仍显示旧状态。
+          const p = propsRef.current
+          p.onPlayingChange?.(!p.playing)
         }}
         style={{ display: 'block', width: '100%', height: '100%', cursor: props.editingMasks ? 'crosshair' : 'pointer' }}
       />
@@ -1433,6 +1434,7 @@ export default function Preview(props: Props): JSX.Element {
           props.onDuration(e.currentTarget.duration)
         }}
         onSeeked={() => { seekSuppressRef.current = 0 }}
+        onEnded={() => { propsRef.current.onPlayingChange?.(false) }}
         onTimeUpdate={(e) => {
           // seek 抑制窗口内不回写，避免旧帧时间把刚设置的播放头冲回去。
           if (Date.now() < seekSuppressRef.current) return
