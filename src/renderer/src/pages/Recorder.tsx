@@ -200,7 +200,7 @@ export default function Recorder(): JSX.Element {
 
   // ---- Live circular camera preview -------------------------------------
   // Opens one dedicated camera stream on mount and draws it into a circle with
-  // the EXACT same cover-crop + skin beauty math the editor/export use, so what
+  // the EXACT same cover-crop + radial beauty math the editor/export use, so what
   // the user sees while positioning their face equals the final video. The
   // recording reuses this same stream (see beginRecording) so the camera is
   // captured exactly once.

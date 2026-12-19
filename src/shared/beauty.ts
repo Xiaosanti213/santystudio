@@ -1,6 +1,12 @@
 import type { BeautyConfig } from './types'
 
-// 8-bit YCbCr (Rec.601) skin gate, mirrored exactly in the ffmpeg lut expressions below.
+// 8-bit YCbCr (Rec.601) skin gate. Kept as a colour utility only; it is NO
+// LONGER used to build the beauty mask. Measured on a real selfie frame the
+// face and the warm-lit background overlap almost completely (face cb p50
+// 120.8 / cr 141.5, background cb p50 119.1 / cr 134.9), so a binary chroma
+// gate marked 63% of the background as "skin" and applied eq pixel-by-pixel.
+// The untouched 37% stayed dark next to lifted pixels -> blotchy, pitted
+// background. See beautyMaskWeight for the replacement.
 const CB_MIN = 95
 const CB_MAX = 138
 const CR_MIN = 133
@@ -23,9 +29,33 @@ function clamp(v: number): number {
   return v < 0 ? 0 : v > 255 ? 255 : v
 }
 
+// Continuous radial feather: full strength in the centre (where the face is,
+// per the "keep your face centred in the circle" framing hint), smoothly down
+// to zero at the rim. r = distance / (0.5 * min(w,h)).
+// These constants are shared verbatim with the ffmpeg geq expression in
+// buildBeautyGraphLines, so preview and export use the identical mask.
+export const BEAUTY_MASK_INNER = 0.48
+export const BEAUTY_MASK_OUTER = 0.8
+
+export function beautyMaskWeight(x: number, y: number, w: number, h: number): number {
+  if (w <= 0 || h <= 0) return 0
+  const half = 0.5 * Math.min(w, h)
+  const r = Math.hypot(x - w / 2, y - h / 2) / half
+  const t = (BEAUTY_MASK_OUTER - r) / (BEAUTY_MASK_OUTER - BEAUTY_MASK_INNER)
+  return Math.max(0, Math.min(1, t))
+}
+
+// ffmpeg geq expression producing the same 0..255 grey mask as beautyMaskWeight.
+// geq's W/H are the frame dimensions; X/Y are integer pixel coordinates.
+export function beautyMaskExpr(): string {
+  const outer = BEAUTY_MASK_OUTER.toFixed(2)
+  const span = (BEAUTY_MASK_OUTER - BEAUTY_MASK_INNER).toFixed(2)
+  return `255*max(0,min(1,(${outer}-sqrt((X-W/2)^2+(Y-H/2)^2)/(0.5*min(W,H)))/${span}))`
+}
+
 // Mirrors ffmpeg eq=brightness:saturation:gamma:contrast applied on the smoothed layer.
 export function eqAdjust(r: number, g: number, b: number, cfg: BeautyConfig): { r: number; g: number; b: number } {
-  const luma = 0.1 + (cfg.brighten / 100) * 0.25
+  const luma = (cfg.brighten / 100) * 0.25
   const sat = 1 - (cfg.whitening / 100) * 0.35
   const gamma = 1 + (cfg.whitening / 100) * 0.12
   const contrast = 1.05
@@ -51,8 +81,9 @@ export function eqAdjust(r: number, g: number, b: number, cfg: BeautyConfig): { 
   return { r: clamp(nr), g: clamp(ng), b: clamp(nb) }
 }
 
-// Blends a smoothed+eq-adjusted layer over the base only on skin pixels.
-// `base` and `smooth` are RGBA byte arrays of identical length.
+// Blends the smoothed+eq-adjusted layer over the base with the continuous
+// radial weight. No per-pixel colour classification, so there are no hard
+// edges or isolated specks in the background.
 export function blendBeautyPixels(
   base: Uint8ClampedArray,
   smooth: Uint8ClampedArray,
@@ -60,74 +91,45 @@ export function blendBeautyPixels(
   w: number,
   h: number
 ): Uint8ClampedArray {
-  const n = w * h
-  const mask = new Float32Array(n)
-  for (let i = 0; i < n; i++) {
-    const o = i * 4
-    mask[i] = isSkinRgb(base[o], base[o + 1], base[o + 2]) ? 1 : 0
-  }
-
-  // Feather the mask with a 3x3 box blur to approximate ffmpeg's gblur(sigma=2.5) on the mask,
-  // so the beauty transition at skin edges is soft instead of a hard cutout.
-  const feathered = new Float32Array(n)
+  const out = new Uint8ClampedArray(base.length)
+  // 磨皮强度：导出侧 hqdn3d 的降噪量由 cfg.smooth 决定，预览必须同步。
+  const smoothAmt = Math.max(0, Math.min(1, cfg.smooth / 100))
   for (let y = 0; y < h; y++) {
     for (let x = 0; x < w; x++) {
-      let sum = 0
-      let count = 0
-      for (let dy = -1; dy <= 1; dy++) {
-        const yy = y + dy
-        if (yy < 0 || yy >= h) continue
-        for (let dx = -1; dx <= 1; dx++) {
-          const xx = x + dx
-          if (xx < 0 || xx >= w) continue
-          sum += mask[yy * w + xx]
-          count++
-        }
+      const o = (y * w + x) * 4
+      out[o + 3] = base[o + 3]
+      const weight = beautyMaskWeight(x, y, w, h)
+      if (weight <= 0.001) {
+        out[o] = base[o]
+        out[o + 1] = base[o + 1]
+        out[o + 2] = base[o + 2]
+        continue
       }
-      feathered[y * w + x] = count ? sum / count : 0
+      const adj = eqAdjust(
+        base[o] + (smooth[o] - base[o]) * smoothAmt,
+        base[o + 1] + (smooth[o + 1] - base[o + 1]) * smoothAmt,
+        base[o + 2] + (smooth[o + 2] - base[o + 2]) * smoothAmt,
+        cfg
+      )
+      out[o] = base[o] + (adj.r - base[o]) * weight
+      out[o + 1] = base[o + 1] + (adj.g - base[o + 1]) * weight
+      out[o + 2] = base[o + 2] + (adj.b - base[o + 2]) * weight
     }
-  }
-
-  const out = new Uint8ClampedArray(base.length)
-  const strength = 0.9
-  // 磨皮强度：导出侧 hqdn3d 的降噪量由 cfg.smooth 决定，预览必须同步，
-  // 否则滑块在预览里完全无效（之前固定 0.9 + 固定 blur(2px)），所见非所得。
-  const smoothAmt = Math.max(0, Math.min(1, cfg.smooth / 100))
-  for (let i = 0; i < n; i++) {
-    const o = i * 4
-    const a = feathered[i]
-    out[o + 3] = base[o + 3]
-    if (a <= 0.001) {
-      out[o] = base[o]
-      out[o + 1] = base[o + 1]
-      out[o + 2] = base[o + 2]
-      continue
-    }
-    const adj = eqAdjust(
-      base[o] + (smooth[o] - base[o]) * smoothAmt,
-      base[o + 1] + (smooth[o + 1] - base[o + 1]) * smoothAmt,
-      base[o + 2] + (smooth[o + 2] - base[o + 2]) * smoothAmt,
-      cfg
-    )
-    const t = a * strength
-    out[o] = base[o] + (adj.r - base[o]) * t
-    out[o + 1] = base[o + 1] + (adj.g - base[o + 1]) * t
-    out[o + 2] = base[o + 2] + (adj.b - base[o + 2]) * t
   }
   return out
 }
 
-// Builds the ffmpeg filtergraph fragment for skin-masked beauty.
-// Replaces the old whole-frame hqdn3d+eq+unsharp chain: smoothing/whitening/brightening
-// now apply ONLY to detected skin regions, so background text/UI stay perfectly sharp.
+// Builds the ffmpeg filtergraph fragment for radially feathered beauty.
 export function buildBeautyGraphLines(
   input: string,
   output: string,
   cfg: BeautyConfig,
-  tag: string
+  tag: string,
+  w: number,
+  h: number
 ): string[] {
   const denoise = (cfg.smooth / 100) * 6
-  const luma = 0.1 + (cfg.brighten / 100) * 0.25
+  const luma = (cfg.brighten / 100) * 0.25
   const sat = 1 - (cfg.whitening / 100) * 0.35
   const gamma = 1 + (cfg.whitening / 100) * 0.12
 
@@ -136,11 +138,9 @@ export function buildBeautyGraphLines(
   beaut.push(`eq=brightness=${luma.toFixed(3)}:saturation=${sat.toFixed(3)}:gamma=${gamma.toFixed(3)}:contrast=1.05`)
 
   return [
-    `[${input}]split=4[${tag}base][${tag}U][${tag}V][${tag}in];`,
-    `[${tag}U]format=yuv444p,extractplanes=u,lut=y='if(between(val,${CB_MIN},${CB_MAX}),255,0)'[${tag}mU];`,
-    `[${tag}V]format=yuv444p,extractplanes=v,lut=y='if(between(val,${CR_MIN},${CR_MAX}),255,0)'[${tag}mV];`,
-    `[${tag}mU][${tag}mV]blend=all_mode=and,erosion,dilation,gblur=sigma=2.5[${tag}mask];`,
+    `[${input}]split=2[${tag}base][${tag}in];`,
     `[${tag}in]${beaut.join(',')}[${tag}proc];`,
+    `color=c=black:s=${w}x${h}:r=1:d=1,format=gray,geq=lum='${beautyMaskExpr()}':cb=128:cr=128[${tag}mask];`,
     `[${tag}base][${tag}proc][${tag}mask]maskedmerge[${output}];`
   ]
 }

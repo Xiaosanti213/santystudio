@@ -960,7 +960,7 @@ export async function exportVideo(
   }
 
   if (options.beauty.enabled && options.beauty.target === 'all') {
-    graph.push(...buildBeautyGraphLines(stage, 'bmain', options.beauty, 'm'))
+    graph.push(...buildBeautyGraphLines(stage, 'bmain', options.beauty, 'm', W, H))
     stage = 'bmain'
   }
 
@@ -1013,7 +1013,7 @@ export async function exportVideo(
     const pipW = Math.round(pipH)
     graph.push(`[1:v]scale=${pipW}:${pipH}[cam_s];`)
     if (options.beauty.enabled) {
-      graph.push(...buildBeautyGraphLines('cam_s', 'cam_b', options.beauty, 'c'))
+      graph.push(...buildBeautyGraphLines('cam_s', 'cam_b', options.beauty, 'c', pipW, pipH))
       graph.push(`[cam_b]${pipAlpha(options.camera.shape)}[cam];`)
     } else {
       graph.push(`[cam_s]${pipAlpha(options.camera.shape)}[cam];`)
