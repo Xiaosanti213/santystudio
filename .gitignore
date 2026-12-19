@@ -4,3 +4,31 @@ release/
 dist/
 *.log
 .DS_Store
+
+# Env / secrets
+.env
+.env.*
+!.env.example
+
+# Editor / IDE
+.idea/
+.vscode/
+*.suo
+*.swp
+
+# Build caches
+.vite/
+.vitest/
+coverage/
+*.tsbuildinfo
+
+# Local user data (never commit recordings / projects / models)
+userData/
+recordings/
+projects/
+models/
+*.local
+
+# OS
+Thumbs.db
+desktop.ini
