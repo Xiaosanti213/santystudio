@@ -5,7 +5,7 @@ import type {
   MousePoint,
   ProjectMeta,
   ZoomKeyframe
-} from '../../../shared/types'
+} from './types'
 
 function overlapRatio(a: [number, number], b: [number, number]): number {
   const o = Math.max(0, Math.min(a[1], b[1]) - Math.max(a[0], b[0]))
@@ -114,4 +114,12 @@ export function draftStats(draft: EditDraft, enabled: Set<string>): DraftStats {
     highlightCount: draft.highlights.filter((h) => enabled.has(h.id)).length,
     zoomCount: draft.zooms.filter((z) => enabled.has(z.id)).length
   }
+}
+
+/**
+ * Unattended variant of draftToPatch: accept every suggestion. Used by the
+ * one-click auto-edit pipeline, where there is no user to tick checkboxes.
+ */
+export function applyDraftToProject(project: ProjectMeta, draft: EditDraft): Partial<ProjectMeta> {
+  return draftToPatch(draft, new Set(allDraftIds(draft)), project, project.mouse ?? [])
 }

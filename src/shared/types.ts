@@ -324,3 +324,32 @@ export interface PackageResult {
   destDir: string
   fileCount: number
 }
+
+/** Stages reported by the unattended one-click auto-edit pipeline. */
+export type AutoEditStage = 'transcribe' | 'draft' | 'apply' | 'export' | 'verify' | 'done'
+
+export interface AutoEditOptions {
+  projectId: string
+  skill: EditSkill
+  hint?: string
+  /** Same ExportOptions the regular export button builds, including outPath. */
+  options: ExportOptions
+}
+
+export interface AutoEditResult {
+  outPath: string
+  bytes: number
+  duration: number
+  width: number
+  height: number
+  hasAudio: boolean
+  source: EditDraft['source']
+  llmConfigured: boolean
+  subtitlesAdded: number
+  deletions: number
+  chapters: number
+  highlights: number
+  zooms: number
+  /** Patch applied to the project, so the renderer can keep undo history in sync. */
+  patch: Partial<ProjectMeta>
+}

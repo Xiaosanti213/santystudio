@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { heuristicEditDraft, EDIT_SKILLS, buildDraftPrompt, subsInside, transcriptText } from '../src/shared/edit-skills.ts'
-import { draftToPatch, allDraftIds, draftStats } from '../src/renderer/src/lib/draft.ts'
+import { applyDraftToProject, draftToPatch, allDraftIds, draftStats } from '../src/shared/draft.ts'
 import type { EditDraft, ManualCut, MousePoint, ProjectMeta, SubtitleSegment } from '../src/shared/types.ts'
 
 function seg(id: string, start: number, end: number, text = 'x'): SubtitleSegment {
@@ -246,4 +246,22 @@ test('draftStats counts only enabled suggestions and sums removed seconds', () =
   assert.equal(half.chapterCount, 1)
   assert.equal(half.highlightCount, 0)
   assert.equal(half.zoomCount, 0)
+})
+test('applyDraftToProject accepts every suggestion for unattended auto-edit', () => {
+  const draft = makeDraft()
+  const project = baseProject()
+  const patch = applyDraftToProject(project, draft)
+  assert.equal(patch.manualCuts?.length, 2)
+  assert.equal(patch.chapters?.length, 2)
+  assert.equal(patch.highlights?.length, 1)
+  assert.equal(patch.zoomKeyframes?.length, 2)
+  // Every sub id inside the proposed deletions is marked removed.
+  for (const d of draft.deletions) for (const id of d.subIds) assert.ok(patch.removedSubs?.includes(id))
+  // Same as the interactive path with all boxes ticked.
+  assert.deepEqual(patch, draftToPatch(draft, new Set(allDraftIds(draft)), project, project.mouse))
+})
+
+test('applyDraftToProject returns an empty patch for an empty draft', () => {
+  const empty: EditDraft = { skill: 'tutorial', source: 'heuristic', summary: '', deletions: [], chapters: [], highlights: [], zooms: [] }
+  assert.deepEqual(applyDraftToProject(baseProject(), empty), {})
 })

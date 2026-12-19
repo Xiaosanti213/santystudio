@@ -1,6 +1,9 @@
 import { contextBridge, ipcRenderer } from 'electron'
 import type {
   AppSettings,
+  AutoEditOptions,
+  AutoEditResult,
+  AutoEditStage,
   Chapter,
   EditDraft,
   EditSkill,
@@ -107,6 +110,13 @@ const api = {
     const listener = (_e: unknown, p: number): void => cb(p)
     ipcRenderer.on('export:progress', listener)
     return () => ipcRenderer.removeListener('export:progress', listener)
+  },
+  autoEdit: (opts: AutoEditOptions): Promise<AutoEditResult> =>
+    ipcRenderer.invoke('project:autoEdit', opts),
+  onAutoEditStage: (cb: (s: AutoEditStage) => void): (() => void) => {
+    const listener = (_e: unknown, s: AutoEditStage): void => cb(s)
+    ipcRenderer.on('autoEdit:stage', listener)
+    return () => ipcRenderer.removeListener('autoEdit:stage', listener)
   },
 
   whisperStatus: () => ipcRenderer.invoke('whisper:status'),

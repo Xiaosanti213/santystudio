@@ -15,11 +15,12 @@ import {
 import { buildZoomKeyframes, sampleZoomAt } from '../../../shared/zoom'
 import { transitionedDuration } from '../../../shared/transitions'
 import { EDIT_SKILLS } from '../../../shared/edit-skills'
-import { allDraftIds, draftStats, draftToPatch } from '../lib/draft'
+import { allDraftIds, draftStats, draftToPatch } from '../../../shared/draft'
 import type {
   Annotation,
   AnnotationType,
   AspectRatio,
+  AutoEditStage,
   BeautyConfig,
   BackgroundConfig,
   CameraConfig,
@@ -34,6 +35,15 @@ import type {
   SubtitleStyle,
   ZoomKeyframe
 } from '../../../shared/types'
+
+const AUTO_EDIT_STAGE_LABEL: Record<AutoEditStage, string> = {
+  transcribe: '① 语音转写中…',
+  draft: '② 生成剪辑方案中…',
+  apply: '③ 应用剪辑中…',
+  export: '④ 导出成片中…',
+  verify: '⑤ 校验成片中…',
+  done: '✓ 完成'
+}
 
 export default function Editor(): JSX.Element {
   const project = useStore((s) => s.project)
@@ -57,6 +67,8 @@ export default function Editor(): JSX.Element {
   const [draft, setDraft] = useState<EditDraft | null>(null)
   const [draftEnabled, setDraftEnabled] = useState<Set<string>>(new Set())
   const [detectingFiller, setDetectingFiller] = useState(false)
+  const [autoEditBusy, setAutoEditBusy] = useState(false)
+  const [autoEditStage, setAutoEditStage] = useState<AutoEditStage | null>(null)
 
   const [autoZoom, setAutoZoom] = useState(project?.autoZoom ?? true)
   const [cursorEffects, setCursorEffects] = useState(project?.cursorEffects ?? true)
@@ -110,7 +122,8 @@ export default function Editor(): JSX.Element {
     window.api.whisperStatus().then(setWhisper).catch(() => {})
     window.api.llmStatus().then(setLlmCfg).catch(() => {})
     const off = window.api.onExportProgress((p) => setProgress(p))
-    return off
+    const offStage = window.api.onAutoEditStage((s) => setAutoEditStage(s))
+    return () => { off(); offStage() }
   }, [])
 
   useEffect(() => {
@@ -754,6 +767,40 @@ export default function Editor(): JSX.Element {
     )
   }
 
+  const runAutoEdit = async (): Promise<void> => {
+    if (!project) return
+    const outPath = await window.api.saveVideoDialog()
+    if (!outPath) return
+    persistForExport()
+    setAutoEditBusy(true)
+    setAutoEditStage('transcribe')
+    setProgress(0)
+    try {
+      const r = await window.api.autoEdit({
+        projectId: project.id,
+        skill: editSkill,
+        hint: editHint || undefined,
+        options: buildExportOptions(outPath)
+      })
+      // The main process already persisted the draft. Keep the renderer's undo
+      // history in sync, and reload the project when it added new subtitles.
+      if (r.subtitlesAdded > 0) {
+        const fresh = await window.api.getProject(project.id)
+        if (fresh) setProject(fresh)
+      } else if (Object.keys(r.patch).length > 0) {
+        useHistory.getState().commit(r.patch)
+      }
+      toast.success(
+        `一键出片完成：${r.outPath}（${fmtTime(r.duration)} · ${(r.bytes / 1048576).toFixed(1)} MB · 剪掉 ${r.deletions} 段 · ${r.source === 'llm' ? '模型方案' : '规则兜底'}）`
+      )
+    } catch (e) {
+      toast.error(String(e).replace(/^Error:\s*/, ''))
+    } finally {
+      setAutoEditBusy(false)
+      setAutoEditStage(null)
+    }
+  }
+
   const num = (label: string, value: number, onChange: (v: number) => void, min = 0): JSX.Element => (
     <div className="toggle-row">
       <span>{label}</span>
@@ -978,9 +1025,26 @@ export default function Editor(): JSX.Element {
               onChange={(e) => setEditHint(e.target.value)}
               style={{ width: '100%', marginBottom: 8, background: 'var(--bg-3)', color: 'var(--text)', border: '1px solid var(--border)', borderRadius: 6, padding: '4px 8px' }}
             />
-            <button className="btn" style={{ width: '100%' }} onClick={runDraft} disabled={drafting || project.subtitles.length === 0}>
+            <button className="btn" style={{ width: '100%' }} onClick={runDraft} disabled={drafting || project.subtitles.length === 0 || autoEditBusy}>
               {drafting ? '生成中…' : 'AI 生成剪辑方案'}
             </button>
+            <button className="btn primary" style={{ width: '100%', marginTop: 6 }} onClick={runAutoEdit} disabled={autoEditBusy || exporting}>
+              {autoEditBusy ? '一键出片中…' : '🚀 一键出片（自动转写 → 剪辑 → 导出）'}
+            </button>
+            <p style={{ color: 'var(--muted)', fontSize: 11, margin: '6px 0 0' }}>
+              选好成片位置后无需再点：缺字幕自动转写、生成并全量应用方案、导出 MP4、校验成片。需先在设置页准备 Whisper；配了 LLM 才做内容级剪辑，否则走规则兜底。
+            </p>
+            {autoEditStage && (
+              <div style={{ marginTop: 6, display: 'flex', alignItems: 'center', gap: 8, fontSize: 11, color: 'var(--accent)' }}>
+                <span>
+                  {AUTO_EDIT_STAGE_LABEL[autoEditStage]}
+                  {autoEditStage === 'export' ? ` ${Math.round(progress * 100)}%` : ''}
+                </span>
+                {autoEditStage === 'export' && (
+                  <button className="btn ghost" style={{ padding: '2px 8px', fontSize: 11 }} onClick={cancelExport}>取消导出</button>
+                )}
+              </div>
+            )}
 
             {draft && (
               <div style={{ marginTop: 10, border: '1px solid var(--border)', borderRadius: 6, padding: 8, background: 'var(--bg-3)' }}>

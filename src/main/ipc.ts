@@ -34,7 +34,8 @@ import type { TranscribeOptions } from './whisper'
 import { checkWhisperSetup, downloadModel, installWhisperBin } from './whisper-setup'
 import { isValidWhisperModel } from '../shared/whisper-setup'
 import { detectFillerWords, generateChapters, generateEditDraft, llmStatus } from './llm'
-import type { EditDraft, EditSkill } from '../shared/types'
+import type { AutoEditOptions, AutoEditResult, AutoEditStage, EditDraft, EditSkill } from '../shared/types'
+import { applyDraftToProject } from '../shared/draft'
 import type { FillerResult } from '../shared/filler'
 import { markClick } from './mouse-tracker'
 import { globalHookAvailable } from './global-hook'
@@ -58,7 +59,7 @@ import {
 import { loadSettings, saveSettings, isEncryptionAvailable } from './settings'
 import { configFromSettings, getHotkeyStatus, registerRecordHotkeys } from './hotkeys'
 import { sendHotkeyAction } from './index'
-import { copyFileSync, existsSync, mkdirSync, unlinkSync, writeFileSync } from 'fs'
+import { copyFileSync, existsSync, mkdirSync, statSync, unlinkSync, writeFileSync } from 'fs'
 import { normalizeProject } from '../shared/defaults'
 import type {
   AppSettings,
@@ -360,6 +361,84 @@ export function registerIpcHandlers(): void {
   ipcMain.handle('project:cancelExport', () => {
     exportAbort?.abort()
     return true
+  })
+
+  // Unattended one-click pipeline: transcribe (only when needed) -> propose an
+  // edit draft -> accept every suggestion -> export -> verify the output file.
+  // The renderer only picks the destination; no confirmation clicks in between.
+  ipcMain.handle('project:autoEdit', async (_e, opts: AutoEditOptions): Promise<AutoEditResult> => {
+    const labels: Record<AutoEditStage, string> = {
+      transcribe: '语音转写',
+      draft: '生成剪辑方案',
+      apply: '应用剪辑',
+      export: '导出成片',
+      verify: '成片校验',
+      done: '完成'
+    }
+    const state = { stage: 'transcribe' as AutoEditStage }
+    const stage = (s: AutoEditStage): void => {
+      state.stage = s
+      mainWindow?.webContents.send('autoEdit:stage', s)
+    }
+    const meta = loadProject(opts.projectId)
+    if (!meta) throw new Error('项目不存在')
+    const settings = loadSettings()
+    let subtitlesAdded = 0
+    try {
+      if (meta.subtitles.length === 0) {
+        stage('transcribe')
+        if (!whisperStatus(settings.whisperModel).ready) {
+          throw new Error('本地 Whisper 未就绪，请到设置页「一键准备」安装引擎与模型')
+        }
+        meta.subtitles = await transcribe(meta.videoPath, meta.duration, {
+          language: 'zh',
+          model: settings.whisperModel as TranscribeOptions['model']
+        })
+        subtitlesAdded = meta.subtitles.length
+        saveProject(meta)
+      }
+      stage('draft')
+      const draft = await generateEditDraft(meta.subtitles, opts.skill, opts.hint, meta.duration, meta.mouse)
+      stage('apply')
+      const patch = applyDraftToProject(meta, draft)
+      Object.assign(meta, patch)
+      saveProject(meta)
+      stage('export')
+      // Same hasEdits rule as project:export, so an all-cut project never
+      // silently falls back to the full unedited source.
+      const hasEdits = (meta.removedSubs?.length ?? 0) > 0 || (meta.manualCuts?.length ?? 0) > 0
+      const clips = hasEdits ? (meta.clips ?? []) : undefined
+      const ok = await runExportWithCancel((signal) =>
+        exportVideo(meta, opts.options, clips, (p) => mainWindow?.webContents.send('export:progress', p), signal)
+      )
+      if (!ok) throw new Error('导出已取消')
+      recordExportSuccess('video', opts.projectId)
+      stage('verify')
+      const bytes = statSync(opts.options.outPath).size
+      const info = await probe(opts.options.outPath)
+      if (bytes < 1024 || info.duration <= 0) throw new Error('成片为空或无法读取时长')
+      stage('done')
+      return {
+        outPath: opts.options.outPath,
+        bytes,
+        duration: info.duration,
+        width: info.width,
+        height: info.height,
+        hasAudio: info.hasAudio,
+        source: draft.source,
+        llmConfigured: llmStatus().configured,
+        subtitlesAdded,
+        deletions: draft.deletions.length,
+        chapters: draft.chapters.length,
+        highlights: draft.highlights.length,
+        zooms: draft.zooms.length,
+        patch
+      }
+    } catch (err) {
+      if (state.stage === 'export') recordExportFailure()
+      const msg = err instanceof Error ? err.message : String(err)
+      throw new Error(`一键出片失败（${labels[state.stage]}阶段）：${msg}`)
+    }
   })
 
   ipcMain.handle('whisper:status', () => whisperStatus(loadSettings().whisperModel))
