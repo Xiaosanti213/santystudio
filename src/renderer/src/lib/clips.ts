@@ -98,6 +98,26 @@ export function sourceToEditedTime(sourceT: number, clips: Clip[]): number {
   return clips[clips.length - 1].end
 }
 
+// Relative seek (arrow keys / ±5s buttons). Playback state is intentionally not
+// touched by the caller. When the target lands in a removed span, seek backwards
+// to the end of the previous kept span (for delta<0) or forwards to the start of
+// the next kept span (for delta>0), so the playhead never jumps the wrong way.
+export function relativeSeekSourceTime(
+  t: number,
+  delta: number,
+  duration: number,
+  clips: Clip[]
+): number {
+  const next = Math.max(0, Math.min(duration, t + delta))
+  if (clips.length === 0 || keepClipAtSource(next, clips)) return next
+  if (delta < 0) {
+    const prev = [...clips].reverse().find((c) => c.sourceStart <= next - 1e-6)
+    return prev ? Math.max(prev.sourceStart, clipSourceEnd(prev) - 0.001) : clips[0].sourceStart
+  }
+  const nxt = nextKeepStartAfter(next, clips)
+  return nxt != null ? nxt : clipSourceEnd(clips[clips.length - 1])
+}
+
 // Returns the keep clip whose source span contains sourceT, or null when sourceT
 // lands inside a removed region or past the end of the footage. The preview uses
 // this to detect that the raw video is playing removed footage and seek it forward.

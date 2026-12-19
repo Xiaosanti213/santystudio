@@ -8,6 +8,7 @@ files:
   - package.json
 asarUnpack:
   - node_modules/ffmpeg-static/**/*
+afterPack: ./scripts/ensure-ffmpeg.cjs
 
 publish:
   provider: github

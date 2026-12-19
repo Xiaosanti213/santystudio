@@ -4,7 +4,7 @@ import { useHistory } from '../store/history'
 import { toast } from '../store/toast'
 import Preview from '../components/Preview'
 import Timeline from '../components/Timeline'
-import { computeKeepClips, fmtTime, findSilentGaps, keepClipAtSource, nextKeepStartAfter, clipSourceEnd } from '../lib/clips'
+import { computeKeepClips, fmtTime, findSilentGaps, keepClipAtSource, nextKeepStartAfter, clipSourceEnd, relativeSeekSourceTime } from '../lib/clips'
 import {
   defaultBackground,
   defaultBeauty,
@@ -104,6 +104,7 @@ export default function Editor(): JSX.Element {
   const canRedo = useHistory((s) => s.canRedo())
 
   const skippingRef = useRef(false)
+  const seekByRef = useRef<(delta: number) => void>(() => {})
 
   useEffect(() => {
     window.api.whisperStatus().then(setWhisper).catch(() => {})
@@ -164,7 +165,7 @@ export default function Editor(): JSX.Element {
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
       const target = e.target as HTMLElement | null
-      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) return
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable)) return
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
         e.preventDefault()
         if (e.shiftKey) useHistory.getState().redo()
@@ -176,6 +177,10 @@ export default function Editor(): JSX.Element {
         // 空格键播放/暂停，Stop 时按播放头位置继续。
         e.preventDefault()
         setPlaying((p) => !p)
+      } else if ((e.key === 'ArrowLeft' || e.key === 'ArrowRight') && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        // 方向键 ±5 秒，保持当前播放/暂停状态。
+        e.preventDefault()
+        seekByRef.current(e.key === 'ArrowLeft' ? -5 : 5)
       } else if (e.key === 'Home') {
         e.preventDefault()
         setPlaying(false)
@@ -255,6 +260,13 @@ export default function Editor(): JSX.Element {
     }
     setCurrentTime(t)
   }, [])
+
+  // 相对跳转：不改变播放状态（剪辑软件里按方向键时应当继续播放）。
+  // 落进被剪掉的区间时，向后跳到上一个保留段末尾，向前跳到下一个保留段开头。
+  const seekBy = useCallback((delta: number): void => {
+    setCurrentTime((t) => relativeSeekSourceTime(t, delta, duration, keepClipsRef.current))
+  }, [duration])
+  seekByRef.current = seekBy
 
   const genSubs = async (lang: string): Promise<void> => {
     setTranscribing(true)
@@ -786,6 +798,8 @@ export default function Editor(): JSX.Element {
         <button className="btn primary" onClick={() => setPlaying((p) => !p)} title="播放/暂停（空格键）">
           {playing ? '⏸ 暂停' : '▶ 播放'}
         </button>
+        <button className="btn" onClick={() => seekBy(-5)} title="后退 5 秒（← 键）">⏪ 5s</button>
+        <button className="btn" onClick={() => seekBy(5)} title="快进 5 秒（→ 键）">5s ⏩</button>
         <button className="btn" onClick={() => { setPlaying(false); setCurrentTime(0) }} title="回到开头（Home 键）">⏮ 开头</button>
         <span style={{ fontVariantNumeric: 'tabular-nums', color: 'var(--muted)', fontSize: 13, fontWeight: 600 }}>
           {fmtTime(currentTime)} / {fmtTime(duration)}
@@ -1636,6 +1650,8 @@ export default function Editor(): JSX.Element {
           >
             {playing ? '⏸ 暂停' : '▶ 播放'}
           </button>
+          <button className="btn" onClick={() => seekBy(-5)} title="后退 5 秒（← 键）">⏪ 5s</button>
+          <button className="btn" onClick={() => seekBy(5)} title="快进 5 秒（→ 键）">5s ⏩</button>
           <button
             className="btn"
             onClick={() => { setPlaying(false); setCurrentTime(0) }}
@@ -1647,7 +1663,7 @@ export default function Editor(): JSX.Element {
             {fmtTime(currentTime)} / {fmtTime(duration)}
           </span>
           <span style={{ marginLeft: 'auto', color: 'var(--muted)', fontSize: 12 }}>
-            空格=播放/暂停 · 点刻度尺/视频轨道=跳转 · 拖拽视频轨道=剪辑 · 双击缩放轨道=关键帧
+            空格=播放/暂停 · ←/→=±5s · 点刻度尺/视频轨道=跳转 · 拖拽视频轨道=剪辑 · 双击缩放轨道=关键帧
           </span>
         </div>
         <Timeline
