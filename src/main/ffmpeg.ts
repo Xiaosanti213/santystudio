@@ -129,6 +129,7 @@ export interface VideoInfo {
   height: number
   fps: number
   hasAudio: boolean
+  audioTracks: number
 }
 
 export async function probe(input: string): Promise<VideoInfo> {
@@ -149,8 +150,9 @@ export async function probe(input: string): Promise<VideoInfo> {
       const height = resMatch ? +resMatch[2] : 1080
       const fpsMatch = out.match(/(\d+(?:\.\d+)?)\s*fps/)
       const fps = fpsMatch ? parseFloat(fpsMatch[1]) : 30
-      const hasAudio = /Stream #\d+:\d+.*Audio:/.test(out)
-      resolve({ duration, width, height, fps, hasAudio })
+      const inputInfo = out.split('Stream mapping:')[0]
+      const audioTracks = [...inputInfo.matchAll(/^\s*Stream #0:\d+.*Audio:/gm)].length
+      resolve({ duration, width, height, fps, hasAudio: audioTracks > 0, audioTracks })
     })
   })
 }
@@ -186,8 +188,7 @@ export async function transcodeToMp4(
 // encoder-start offset relative to the screen's PTS=0, so a mic/system recorder
 // that fired a few frames late still lines up with the picture. The video is
 // stream-copied (no re-encode), audio is re-encoded to AAC, and `-shortest`
-// trims to the picture length. On failure the caller falls back to the
-// video-only file, so a broken audio capture never strands the recording.
+// trims to the picture length. Failures must be surfaced to the caller.
 export async function muxAudioTracks(opts: {
   videoPath: string
   output: string
@@ -207,7 +208,7 @@ export async function muxAudioTracks(opts: {
     args.push('-i', path)
     const idx = next++
     const d = delayMs > 0 ? `adelay=${delayMs}:all=1,` : ''
-    filter.push(`[${idx}:a]${d}aresample=async=1[${label}];`)
+    filter.push(`[${idx}:a]${d}aresample=async=1,apad[${label}];`)
     maps.push('-map', `[${label}]`)
   }
   const micOn = !!micPath && existsSync(micPath)
@@ -222,6 +223,34 @@ export async function muxAudioTracks(opts: {
   args.push(...maps)
   args.push('-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k', '-shortest', '-movflags', '+faststart', output)
   await run(args)
+}
+
+export async function muxRecordedAudio(opts: {
+  videoPath: string
+  output: string
+  micPath: string | null
+  systemPath: string | null
+  micDelayMs: number
+  systemDelayMs: number
+}): Promise<VideoInfo> {
+  const tracks = [opts.micPath, opts.systemPath].filter((path): path is string => path !== null)
+  for (const path of tracks) {
+    if (!existsSync(path)) throw new Error(`录制音轨缺失：${path}`)
+  }
+  try {
+    await muxAudioTracks({
+      ...opts,
+      micPath: opts.micPath ?? undefined,
+      systemPath: opts.systemPath ?? undefined
+    })
+    const info = await probe(opts.output)
+    if (info.audioTracks < tracks.length || info.duration <= 0) {
+      throw new Error(`音轨数量不符（期望 ${tracks.length}，实际 ${info.audioTracks}）`)
+    }
+    return info
+  } catch (error) {
+    throw new Error(`录制音轨合成失败，原始录制文件保留在 ${dirname(opts.videoPath)}：${String(error)}`)
+  }
 }
 
 export async function cutClip(

@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { heuristicEditDraft, EDIT_SKILLS, buildDraftPrompt, subsInside, transcriptText } from '../src/shared/edit-skills.ts'
-import { applyDraftToProject, draftToPatch, allDraftIds, draftStats } from '../src/shared/draft.ts'
+import { applyDraftToProject, draftToPatch, allDraftIds, draftStats, prepareAutoEditPatch } from '../src/shared/draft.ts'
 import type { EditDraft, ManualCut, MousePoint, ProjectMeta, SubtitleSegment } from '../src/shared/types.ts'
 
 function seg(id: string, start: number, end: number, text = 'x'): SubtitleSegment {
@@ -141,18 +141,28 @@ test('draftToPatch maps deletions to removedSubs and merged manualCuts', () => {
   assert.ok(cuts[0].start <= cuts[1].start)
 })
 
-test('draftToPatch skips a new cut that largely overlaps an existing one', () => {
+test('draftToPatch skips a new cut contained in an existing one', () => {
   const existing: ManualCut[] = [{ id: 'old', start: 1.9, end: 5.1 }]
   const project = baseProject({ manualCuts: existing })
   const draft = makeDraft()
   const enabled = new Set(allDraftIds(draft))
   const patch = draftToPatch(draft, enabled, project, [])
   const cuts = patch.manualCuts ?? []
-  // d1 [2,5] overlaps old [1.9,5.1] > 50% both ways -> dropped; d2 kept
+  // d1 [2,5] is contained in old [1.9,5.1] -> dropped; d2 kept
   assert.equal(cuts.length, 2)
   assert.ok(cuts.some((c) => c.id === 'old'))
   assert.ok(cuts.some((c) => c.start === 10 && c.end === 12))
   assert.ok(!cuts.some((c) => c.start === 2 && c.end === 5))
+})
+
+test('auto edit keeps the new portion of a partially overlapping cut', () => {
+  const project = baseProject({ duration: 10, manualCuts: [{ id: 'old', start: 1, end: 5 }] })
+  const draft = makeDraft({
+    deletions: [{ id: 'new', start: 4, end: 5.8, reason: '', subIds: [] }],
+    chapters: [], highlights: [], zooms: []
+  })
+  const patch = prepareAutoEditPatch(project, draft)
+  assert.deepEqual(patch.clips?.map((c) => c.sourceStart), [0, 5.8])
 })
 
 test('draftToPatch preserves existing removedSubs and only adds draft subIds', () => {
@@ -264,4 +274,26 @@ test('applyDraftToProject accepts every suggestion for unattended auto-edit', ()
 test('applyDraftToProject returns an empty patch for an empty draft', () => {
   const empty: EditDraft = { skill: 'tutorial', source: 'heuristic', summary: '', deletions: [], chapters: [], highlights: [], zooms: [] }
   assert.deepEqual(applyDraftToProject(baseProject(), empty), {})
+})
+
+test('auto edit recomputes retained clips and preserves existing chapters and zoom', () => {
+  const project = baseProject({
+    duration: 20,
+    clips: [{ id: 'old', sourceStart: 0, start: 0, end: 20 }],
+    manualCuts: [{ id: 'old-cut', start: 14, end: 16 }],
+    chapters: [{ id: 'old-chapter', start: 1, title: 'Keep' }],
+    zoomKeyframes: [{ t: 1, zoom: 1.2, cx: 0.5, cy: 0.5 }]
+  })
+  const patch = prepareAutoEditPatch(project, makeDraft())
+  assert.deepEqual(patch.clips?.map((c) => [c.sourceStart, c.end - c.start]), [
+    [0, 2], [5, 5], [12, 2], [16, 4]
+  ])
+  assert.equal(patch.chapters, undefined)
+  assert.equal(patch.zoomKeyframes, undefined)
+})
+
+test('auto edit retains an empty clip list when all footage is cut', () => {
+  const project = baseProject({ duration: 5, clips: [{ id: 'old', start: 0, end: 5, sourceStart: 0 }] })
+  const draft = makeDraft({ deletions: [{ id: 'all', start: 0, end: 5, reason: '', subIds: [] }] })
+  assert.deepEqual(prepareAutoEditPatch(project, draft).clips, [])
 })

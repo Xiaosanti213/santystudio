@@ -1,11 +1,12 @@
 import { test, before, after } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, existsSync, statSync, rmSync } from 'node:fs'
+import { mkdtempSync, existsSync, statSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import ffmpegStatic from 'ffmpeg-static'
-import { exportVideo, exportGif, isExportAborted, remapSubs } from '../src/main/ffmpeg.ts'
+import { exportVideo, exportGif, isExportAborted, remapSubs, muxRecordedAudio } from '../src/main/ffmpeg.ts'
+import { prepareAutoEditPatch } from '../src/shared/draft.ts'
 import { defaultBackground, defaultBeauty, defaultCamera, defaultSubtitleStyle } from '../src/shared/defaults.ts'
 import { visibleSubtitleText } from '../src/shared/subtitle-text.ts'
 import { computeKeepClips } from '../src/renderer/src/lib/clips.ts'
@@ -210,6 +211,39 @@ test('export with a partial clip trims the output to that clip', { timeout: 1800
   assert.ok(statSync(out).size > 0, 'output file should be non-empty')
   const d = ffmpegDuration(out)
   assert.ok(d > 0.4 && d < 0.65, `expected ~0.5s output, got ${d}s`)
+})
+
+test('automatic draft cuts are reflected in the exported duration', { timeout: 180000 }, async () => {
+  const meta = { ...makeMeta(), clips: [{ id: 'old', sourceStart: 0, start: 0, end: 1 }] }
+  const patch = prepareAutoEditPatch(meta, {
+    skill: 'tutorial', source: 'heuristic', summary: '',
+    deletions: [{ id: 'cut', start: 0.25, end: 0.75, reason: '', subIds: [] }],
+    chapters: [], highlights: [], zooms: []
+  })
+  const out = join(dir, 'auto-cut.mp4')
+  Object.assign(meta, patch)
+  await exportVideo(meta, makeOptions(out), meta.clips)
+  const duration = ffmpegDuration(out)
+  assert.ok(duration > 0.4 && duration < 0.7, `expected ~0.5s, got ${duration}s`)
+})
+
+test('recorded audio mux preserves both tracks and pads shorter audio', { timeout: 180000 }, async () => {
+  const out = join(dir, 'recorded-audio.mp4')
+  const info = await muxRecordedAudio({
+    videoPath: input, output: out, micPath: musicInput, systemPath: musicInput,
+    micDelayMs: 0, systemDelayMs: 0
+  })
+  assert.equal(info.audioTracks, 2)
+  assert.ok(info.duration > 0.85, `short audio truncated video to ${info.duration}s`)
+})
+
+test('recorded audio mux reports invalid audio instead of returning silent video', { timeout: 180000 }, async () => {
+  const invalid = join(dir, 'invalid-audio.webm')
+  writeFileSync(invalid, 'not audio')
+  await assert.rejects(muxRecordedAudio({
+    videoPath: input, output: join(dir, 'invalid-mux.mp4'), micPath: invalid,
+    systemPath: null, micDelayMs: 0, systemDelayMs: 0
+  }), /录制音轨合成失败/)
 })
 
 test('export burns subtitles into the video', { timeout: 180000 }, async () => {

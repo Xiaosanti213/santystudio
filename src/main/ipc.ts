@@ -35,7 +35,7 @@ import { checkWhisperSetup, downloadModel, installWhisperBin } from './whisper-s
 import { isValidWhisperModel } from '../shared/whisper-setup'
 import { detectFillerWords, generateChapters, generateEditDraft, llmStatus } from './llm'
 import type { AutoEditOptions, AutoEditResult, AutoEditStage, EditDraft, EditSkill } from '../shared/types'
-import { applyDraftToProject } from '../shared/draft'
+import { prepareAutoEditPatch } from '../shared/draft'
 import type { FillerResult } from '../shared/filler'
 import { markClick } from './mouse-tracker'
 import { globalHookAvailable } from './global-hook'
@@ -395,14 +395,12 @@ export function registerIpcHandlers(): void {
           model: settings.whisperModel as TranscribeOptions['model']
         })
         subtitlesAdded = meta.subtitles.length
-        saveProject(meta)
       }
       stage('draft')
       const draft = await generateEditDraft(meta.subtitles, opts.skill, opts.hint, meta.duration, meta.mouse)
       stage('apply')
-      const patch = applyDraftToProject(meta, draft)
+      const patch = prepareAutoEditPatch(meta, draft)
       Object.assign(meta, patch)
-      saveProject(meta)
       stage('export')
       // Same hasEdits rule as project:export, so an all-cut project never
       // silently falls back to the full unedited source.
@@ -412,11 +410,15 @@ export function registerIpcHandlers(): void {
         exportVideo(meta, opts.options, clips, (p) => mainWindow?.webContents.send('export:progress', p), signal)
       )
       if (!ok) throw new Error('导出已取消')
-      recordExportSuccess('video', opts.projectId)
       stage('verify')
       const bytes = statSync(opts.options.outPath).size
       const info = await probe(opts.options.outPath)
       if (bytes < 1024 || info.duration <= 0) throw new Error('成片为空或无法读取时长')
+      if ((meta.hasMicTrack || meta.hasSystemTrack) && !info.hasAudio) {
+        throw new Error('成片缺少录制音轨，请检查导出设置和原始素材')
+      }
+      saveProject(meta)
+      recordExportSuccess('video', opts.projectId)
       stage('done')
       return {
         outPath: opts.options.outPath,

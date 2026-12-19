@@ -6,20 +6,12 @@ import type {
   ProjectMeta,
   ZoomKeyframe
 } from './types'
-
-function overlapRatio(a: [number, number], b: [number, number]): number {
-  const o = Math.max(0, Math.min(a[1], b[1]) - Math.max(a[0], b[0]))
-  return o / Math.max(0.001, a[1] - a[0])
-}
+import { computeKeepClips } from './clips'
 
 function mergeCuts(existing: ManualCut[], incoming: ManualCut[]): ManualCut[] {
   const out = [...existing]
   for (const c of incoming) {
-    const duplicated = out.some(
-      (e) =>
-        overlapRatio([c.start, c.end], [e.start, e.end]) > 0.5 ||
-        overlapRatio([e.start, e.end], [c.start, c.end]) > 0.5
-    )
+    const duplicated = out.some((e) => c.start >= e.start && c.end <= e.end)
     if (!duplicated) out.push(c)
   }
   return out.sort((a, b) => a.start - b.start)
@@ -122,4 +114,17 @@ export function draftStats(draft: EditDraft, enabled: Set<string>): DraftStats {
  */
 export function applyDraftToProject(project: ProjectMeta, draft: EditDraft): Partial<ProjectMeta> {
   return draftToPatch(draft, new Set(allDraftIds(draft)), project, project.mouse ?? [])
+}
+
+export function prepareAutoEditPatch(project: ProjectMeta, draft: EditDraft): Partial<ProjectMeta> {
+  const patch = applyDraftToProject(project, draft)
+  if (project.chapters.length > 0) delete patch.chapters
+  if (project.zoomKeyframes?.length) delete patch.zoomKeyframes
+  patch.clips = computeKeepClips(
+    project.duration,
+    project.subtitles,
+    patch.removedSubs ?? project.removedSubs,
+    patch.manualCuts ?? project.manualCuts
+  )
+  return patch
 }

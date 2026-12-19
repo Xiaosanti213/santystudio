@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useStore } from '../store/useStore'
-import type { BeautyConfig, KeyPrivacyMode, ProjectMeta, SourceBounds } from '../../../shared/types'
+import type { BeautyConfig, KeyPrivacyMode, SourceBounds } from '../../../shared/types'
 import { beautyBlurRadius, blendBeautyPixels } from '../../../shared/beauty'
 import { defaultBeauty } from '../../../shared/defaults'
 import {
@@ -25,6 +25,8 @@ import {
   type AudioProbeResult
 } from '../../../shared/audio-check'
 import { registerRecordingController } from '../recording-controller'
+import { attachRecordingChunks, finishRecordingChunks } from '../lib/recording-chunks'
+import { toast } from '../store/toast'
 
 interface Source { id: string; name: string; thumbnail: string; bounds: SourceBounds }
 
@@ -116,6 +118,7 @@ export default function Recorder(): JSX.Element {
   const micStreamRef = useRef<MediaStream | null>(null)
   const systemStreamRef = useRef<MediaStream | null>(null)
   const sessionRef = useRef<string | null>(null)
+  const chunkWritersRef = useRef<(() => Promise<void>)[]>([])
   const timerRef = useRef<number | null>(null)
   const countdownTimerRef = useRef<number | null>(null)
   // Drives the on-screen record timer from the SAME pause-offset math the main
@@ -185,15 +188,14 @@ export default function Recorder(): JSX.Element {
       // The main process also runs finalizeActiveSessionsForQuit as a backstop.
       const sid = sessionRef.current
       if (sid) {
-        try { mediaRef.current?.stop() } catch { /* already stopped */ }
-        try { camMediaRef.current?.stop() } catch { /* already stopped */ }
-        try { micMediaRef.current?.stop() } catch { /* already stopped */ }
-        try { systemMediaRef.current?.stop() } catch { /* already stopped */ }
-        streamRef.current?.getTracks().forEach((t) => t.stop())
-        camStreamRef.current?.getTracks().forEach((t) => t.stop())
-        micStreamRef.current?.getTracks().forEach((t) => t.stop())
-        systemStreamRef.current?.getTracks().forEach((t) => t.stop())
-        try { window.api.stopRecord(sid) } catch { /* main process may be gone */ }
+        sessionRef.current = null
+        const writers = chunkWritersRef.current
+        const streams = [streamRef.current, camStreamRef.current, micStreamRef.current, systemStreamRef.current]
+        void finishRecordingChunks(writers)
+          .catch((error) => console.error('录制数据收尾失败：', error))
+          .then(() => window.api.stopRecord(sid))
+          .catch((error) => console.error('录制保存失败：', error))
+          .finally(() => streams.forEach((s) => s?.getTracks().forEach((t) => t.stop())))
       }
     }
   }, [])
@@ -317,39 +319,19 @@ export default function Recorder(): JSX.Element {
     }
     // Stream is opened once on mount; beauty changes are read via beautyRef so
     // sliders don't re-open the camera.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cameraOn])
 
   // Long-recording disk guard: the main process watches free space on the
   // recordings volume while a session is live and pushes warn/critical events.
-  // On critical it has already finalized the file to protect it, so we only
-  // tear down the local encoders and send the user home to the saved project.
+  // On critical, stop through the normal flush path before finalizing.
   // The metrics readout is refreshed on a slow interval so the first-export
   // baseline stays live through a record → edit → export session.
   useEffect(() => {
     const offWarn = window.api.onDiskWarn((info) => setDiskWarn(info))
     const offCrit = window.api.onDiskCritical((info) => {
       setDiskWarn(null)
-      try { mediaRef.current?.stop() } catch { /* not running */ }
-      try { camMediaRef.current?.stop() } catch { /* not running */ }
-      try { micMediaRef.current?.stop() } catch { /* not running */ }
-      try { systemMediaRef.current?.stop() } catch { /* not running */ }
-      streamRef.current?.getTracks().forEach((t) => t.stop())
-      camStreamRef.current?.getTracks().forEach((t) => t.stop())
-      micStreamRef.current?.getTracks().forEach((t) => t.stop())
-      systemStreamRef.current?.getTracks().forEach((t) => t.stop())
-      if (timerRef.current) window.clearInterval(timerRef.current)
-      sessionRef.current = null
-      mediaRef.current = null
-      camMediaRef.current = null
-      micMediaRef.current = null
-      systemMediaRef.current = null
-      setRecording(false)
-      setPaused(false)
-      setErr(
-        `磁盘空间不足（剩余 ${formatBytes(info.freeBytes)}），为避免文件损坏录制已自动停止并保存。请清理磁盘空间后到项目列表查看。`
-      )
-      setView('home')
+      toast.error(`磁盘空间不足（剩余 ${formatBytes(info.freeBytes)}），正在停止并保存录制，请尽快清理空间。`)
+      void ctrlRef.current.stop()
     })
     void window.api.getMetrics().then(setMetrics).catch(() => {})
     const t = window.setInterval(() => {
@@ -360,7 +342,7 @@ export default function Recorder(): JSX.Element {
       offCrit()
       window.clearInterval(t)
     }
-  }, [setView, loadSources])
+  }, [])
 
   const recheckProbe = useCallback(async (): Promise<void> => {
     setProbeBusy(true)
@@ -766,6 +748,7 @@ export default function Recorder(): JSX.Element {
           : undefined
       })
       sessionRef.current = sessionId
+      chunkWritersRef.current = []
 
       // Build an audio-only MediaRecorder that pipes chunks to a main-process
       // track append channel and reports its encoder start so the main process
@@ -779,12 +762,9 @@ export default function Recorder(): JSX.Element {
           ? 'audio/webm;codecs=opus'
           : 'audio/webm'
         const r = new MediaRecorder(src, { mimeType: mime })
-        r.ondataavailable = (e) => {
-          if (e.data.size > 0 && sessionRef.current) {
-            void e.data.arrayBuffer().then((b) => send(sessionRef.current!, b))
-          }
-        }
+        const finish = attachRecordingChunks(r, sessionId, send)
         r.start(500)
+        chunkWritersRef.current.push(finish)
         window.api.reportEncoderStart(sessionId, source, Date.now())
         return r
       }
@@ -792,12 +772,9 @@ export default function Recorder(): JSX.Element {
       // Screen recorder starts FIRST: its encoder start is the timeline anchor
       // the main process rebases every other track to.
       const rec = new MediaRecorder(stream, { mimeType: 'video/webm;codecs=vp9' })
-      rec.ondataavailable = (e) => {
-        if (e.data.size > 0 && sessionRef.current) {
-          void e.data.arrayBuffer().then((buf) => window.api.sendChunk(sessionRef.current!, buf))
-        }
-      }
+      const finishScreen = attachRecordingChunks(rec, sessionId, window.api.sendChunk)
       rec.start(500)
+      chunkWritersRef.current.push(finishScreen)
       // Sample the wall clock the instant the screen encoder starts emitting
       // frames (its PTS=0 origin) and report it to the main process. The main
       // process set the tracker anchor (`startedAt`) when startRecord returned,
@@ -812,12 +789,9 @@ export default function Recorder(): JSX.Element {
 
       if (camStream) {
         const camRec = new MediaRecorder(camStream, { mimeType: 'video/webm;codecs=vp9' })
-        camRec.ondataavailable = (e) => {
-          if (e.data.size > 0 && sessionRef.current) {
-            void e.data.arrayBuffer().then((buf) => window.api.sendCameraChunk(sessionRef.current!, buf))
-          }
-        }
+        const finishCamera = attachRecordingChunks(camRec, sessionId, window.api.sendCameraChunk)
         camRec.start(500)
+        chunkWritersRef.current.push(finishCamera)
         // The camera encoder starts its own PTS=0 a moment after the screen
         // encoder; reporting it lets the main process rebasing the camera clip
         // forward so the PiP lines up with the main picture.
@@ -855,6 +829,7 @@ export default function Recorder(): JSX.Element {
       camMediaRef.current = null
       micMediaRef.current = null
       systemMediaRef.current = null
+      chunkWritersRef.current = []
       streamRef.current = null
       camStreamRef.current = null
       micStreamRef.current = null
@@ -913,26 +888,32 @@ export default function Recorder(): JSX.Element {
     // (and any second stop) will no-op instead of double-finalizing.
     const sid = sessionRef.current
     sessionRef.current = null
+    if (!sid) return
     setBusy(true)
     try {
-      mediaRef.current?.stop()
-      camMediaRef.current?.stop()
-      micMediaRef.current?.stop()
-      systemMediaRef.current?.stop()
+      let chunkError: unknown
+      try {
+        await finishRecordingChunks(chunkWritersRef.current)
+      } catch (error) {
+        chunkError = error
+      }
+      const meta = await window.api.stopRecord(sid)
+      if (chunkError) throw new Error(`部分录制数据保存失败，项目可能不完整：${String(chunkError)}`)
+      if (!meta) throw new Error('录制会话不存在，未能保存项目')
+      setProject(meta)
+      setView('editor')
+    } catch (error) {
+      setErr(`录制保存失败：${String(error)}。原始录制文件保留在录制目录，请勿删除。`)
+    } finally {
       streamRef.current?.getTracks().forEach((t) => t.stop())
       camStreamRef.current?.getTracks().forEach((t) => t.stop())
       micStreamRef.current?.getTracks().forEach((t) => t.stop())
       systemStreamRef.current?.getTracks().forEach((t) => t.stop())
-      if (sid) {
-        const meta: ProjectMeta = await window.api.stopRecord(sid)
-        setProject(meta)
-        setView('editor')
-      }
-    } finally {
       mediaRef.current = null
       camMediaRef.current = null
       micMediaRef.current = null
       systemMediaRef.current = null
+      chunkWritersRef.current = []
       streamRef.current = null
       camStreamRef.current = null
       micStreamRef.current = null

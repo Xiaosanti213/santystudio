@@ -210,7 +210,7 @@ export default function Settings(): JSX.Element {
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
         <div>
           <h1>设置</h1>
-          <p className="sub">配置本地 AI 引擎与默认导出选项，所有数据均保存在本机。</p>
+          <p className="sub">配置本地转写、AI 服务与默认导出选项。使用远程 LLM 时，字幕文本会发送至所配置的服务。</p>
         </div>
         <button className="btn ghost" onClick={() => setView('home')}>← 返回</button>
       </div>

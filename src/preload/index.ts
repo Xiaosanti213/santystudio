@@ -56,7 +56,7 @@ const api = {
   // main process's session anchor, so the difference is directly comparable.
   reportEncoderStart: (sessionId: string, source: EncoderSource, ts: number): void =>
     ipcRenderer.send('record:encoderStarted', sessionId, source, ts),
-  stopRecord: (sessionId: string): Promise<ProjectMeta> =>
+  stopRecord: (sessionId: string): Promise<ProjectMeta | null> =>
     ipcRenderer.invoke('record:stop', sessionId),
   pauseRecord: (sessionId: string): Promise<boolean> => ipcRenderer.invoke('record:pause', sessionId),
   resumeRecord: (sessionId: string): Promise<boolean> => ipcRenderer.invoke('record:resume', sessionId),

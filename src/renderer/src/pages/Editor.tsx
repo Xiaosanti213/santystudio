@@ -791,7 +791,7 @@ export default function Editor(): JSX.Element {
         useHistory.getState().commit(r.patch)
       }
       toast.success(
-        `一键出片完成：${r.outPath}（${fmtTime(r.duration)} · ${(r.bytes / 1048576).toFixed(1)} MB · 剪掉 ${r.deletions} 段 · ${r.source === 'llm' ? '模型方案' : '规则兜底'}）`
+        `一键出片完成：${r.outPath}（${fmtTime(r.duration)} · ${(r.bytes / 1048576).toFixed(1)} MB · 方案建议删减 ${r.deletions} 段 · ${r.source === 'llm' ? '模型方案' : '规则兜底'}），请检查成片`
       )
     } catch (e) {
       toast.error(String(e).replace(/^Error:\s*/, ''))
@@ -1032,7 +1032,7 @@ export default function Editor(): JSX.Element {
               {autoEditBusy ? '一键出片中…' : '🚀 一键出片（自动转写 → 剪辑 → 导出）'}
             </button>
             <p style={{ color: 'var(--muted)', fontSize: 11, margin: '6px 0 0' }}>
-              选好成片位置后无需再点：缺字幕自动转写、生成并全量应用方案、导出 MP4、校验成片。需先在设置页准备 Whisper；配了 LLM 才做内容级剪辑，否则走规则兜底。
+              选好成片位置后自动转写、剪辑并导出；已有章节和手动缩放会保留。使用远程 LLM 时字幕与剪辑偏好会发送至所配置的服务，否则使用本地规则。请检查成片内容。
             </p>
             {autoEditStage && (
               <div style={{ marginTop: 6, display: 'flex', alignItems: 'center', gap: 8, fontSize: 11, color: 'var(--accent)' }}>

@@ -2,7 +2,7 @@
 
 AI-friendly 屏幕录制与视频剪辑工作室，原生跨平台（macOS / Windows / Linux），在 Apple Silicon 上原生 arm64 运行。
 
-> 一句话：录屏 → 自动字幕 → AI 章节 → 一键剪辑 → 导出成片，全流程本地化。
+> 一句话：本地录屏与字幕转写，配合本地规则或自选 LLM 辅助剪辑，导出成片。
 
 ---
 
@@ -96,7 +96,7 @@ npm start
 
 ## ⚙️ 环境一键准备（推荐）
 
-录制前需要 whisper 可执行文件、ggml 模型，macOS 录系统声音还需 BlackHole。项目提供零依赖脚本一键准备（无需先 `npm install`）：
+普通录屏不需要 Whisper。生成字幕或对无字幕素材一键出片需要 whisper 可执行文件和 ggml 模型；macOS 录系统声音还需安装 BlackHole，并在「音频 MIDI 设置」中配置多输出设备，将系统输出切换至该设备，在录制页选择 BlackHole 输入。只录麦克风不需要 BlackHole。项目提供零依赖脚本一键准备（无需先 `npm install`）：
 
 ```bash
 npm run setup
@@ -159,7 +159,7 @@ npm run dist:mac:universal
 
 首次使用录制功能时，系统会弹窗请求权限，请在「系统设置 → 隐私与安全性」中允许。未授权时对应功能不可用。
 
-默认 `gatekeeperAssess: false`，即未签名的本地构建可直接运行；若要分发给其他用户，需用 Apple Developer ID 签名并公证：
+`gatekeeperAssess: false` 只关闭构建过程中的 Gatekeeper 检查，并不保证未签名应用能在其他 Mac 上直接打开。向其他用户分发通常需要 Apple Developer ID 签名并公证：
 
 ```bash
 # 设置签名身份后打包
@@ -259,6 +259,8 @@ export SANTY_LLM_MODEL=gpt-4o-mini                    # 可选
 ```
 
 > 环境变量优先级高于设置；`OPENAI_API_KEY` 也可作为 `SANTY_LLM_API_KEY` 的回退。未配置 LLM 时，章节生成会回退到基于字幕停顿的启发式切分，不影响其它功能。
+>
+> **隐私与费用**：Whisper 在本机处理录音，但使用 LLM 生成章节、语气词或剪辑方案时，会把字幕文本、时间信息及相关剪辑偏好发送到配置的 API 地址。远程服务的数据处理和费用由服务商决定；选择本机兼容服务可避免发送到远程服务器。不配置 LLM 或请求失败时使用本地规则。一键出片会自动应用建议，导出后仍需人工检查成片。
 
 ---
 

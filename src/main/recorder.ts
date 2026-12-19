@@ -10,6 +10,7 @@ import {
   writeFileSync
 } from 'fs'
 import { join } from 'path'
+import { finished } from 'stream/promises'
 import { freeBytesOn, projectsDir, recordingsDir } from './paths'
 import { mainWindow } from './index'
 import {
@@ -25,7 +26,7 @@ import {
   stopMouseTracking
 } from './mouse-tracker'
 import { pauseKeyTracking, resumeKeyTracking, startKeyTracking, stopKeyTracking } from './key-tracker'
-import { probe, transcodeToMp4, muxAudioTracks, resolveFfmpeg, type VideoInfo } from './ffmpeg'
+import { probe, transcodeToMp4, muxRecordedAudio, resolveFfmpeg, type VideoInfo } from './ffmpeg'
 import { saveProject } from './store'
 import { defaultBeauty, normalizeProject } from '../shared/defaults'
 import type { KeyPressEvent, MousePoint, ProjectMeta, RecordOptions } from '../shared/types'
@@ -125,11 +126,14 @@ async function tickDiskGuard(): Promise<void> {
   if (free == null) return
   if (free < DISK_CRITICAL_BYTES) {
     sendToRenderer('record:diskCritical', { freeBytes: free, criticalBytes: DISK_CRITICAL_BYTES })
-    // Finalize synchronously-ish so the file is closed before more writes land.
-    // This mirrors the quit path: each session is finalized independently, one
-    // failing transcode cannot strand the others.
     stopDiskGuard()
-    await finalizeActiveSessionsForQuit()
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      setTimeout(() => {
+        if (hasActiveSession()) void finalizeActiveSessionsForQuit()
+      }, 30_000)
+    } else {
+      await finalizeActiveSessionsForQuit()
+    }
     return
   }
   if (free < DISK_WARN_BYTES) {
@@ -180,6 +184,9 @@ export function startSession(options: RecordOptions): { sessionId: string } {
   const systemOn = !!options.systemAudio
   const systemPath = systemOn ? join(dir, 'system.webm') : null
   const systemStream = systemOn ? createWriteStream(systemPath!) : null
+  for (const output of [stream, cameraStream, micStream, systemStream]) {
+    output?.on('error', (error) => console.error(`录制文件写入失败（${dir}）：`, error))
+  }
   const session: ActiveSession = {
     id,
     dir,
@@ -351,30 +358,32 @@ async function finalizeFiles(args: {
   const { dir, webmPath, cameraPath, crop, cameraOffset, micPath, systemPath, micOffset, systemOffset } = args
   const rawMp4 = join(dir, 'capture-raw.mp4')
   const finalMp4 = join(dir, 'capture.mp4')
+  let videoPath = webmPath
+  if (!existsSync(webmPath)) throw new Error(`录制视频文件缺失：${webmPath}`)
   try {
-    if (existsSync(webmPath)) await transcodeToMp4(webmPath, rawMp4, crop)
-  } catch {
-    /* keep webm if transcode fails */
+    await transcodeToMp4(webmPath, rawMp4, crop)
+    videoPath = rawMp4
+  } catch (error) {
+    if (crop) throw new Error(`录制视频裁剪失败，原始文件保留在 ${dir}：${String(error)}`)
+    console.warn(`录制视频转码失败，使用原始文件 ${webmPath}：`, error)
   }
-  let videoPath = existsSync(rawMp4) ? rawMp4 : webmPath
-  const hasMicTrack = !!micPath && existsSync(micPath)
-  const hasSystemTrack = !!systemPath && existsSync(systemPath)
+  const hasMicTrack = !!micPath
+  const hasSystemTrack = !!systemPath
+  let info: VideoInfo
   if (hasMicTrack || hasSystemTrack) {
-    try {
-      await muxAudioTracks({
-        videoPath,
-        output: finalMp4,
-        micPath: micPath ?? undefined,
-        systemPath: systemPath ?? undefined,
-        micDelayMs: micOffset,
-        systemDelayMs: systemOffset
-      })
-      if (existsSync(finalMp4)) videoPath = finalMp4
-    } catch {
-      /* mux failure → fall back to the video-only file */
-    }
+    info = await muxRecordedAudio({
+      videoPath,
+      output: finalMp4,
+      micPath,
+      systemPath,
+      micDelayMs: micOffset,
+      systemDelayMs: systemOffset
+    })
+    videoPath = finalMp4
+  } else {
+    info = await probe(videoPath)
   }
-  const info = await probe(videoPath)
+  if (info.duration <= 0) throw new Error(`录制视频无法读取，原始文件保留在 ${dir}`)
   let cameraMp4: string | undefined
   if (cameraPath && existsSync(cameraPath)) {
     cameraMp4 = join(dir, 'camera.mp4')
@@ -475,18 +484,21 @@ async function finalizeActiveSession(s: ActiveSession): Promise<ProjectMeta> {
   // offset corrects both. The pause offset was already folded into each `t` by
   // the trackers, and it cancels cleanly here (see applyTimelineOffset).
   const offset = s.videoOffset
-  const mouse = applyTimelineOffset(
-    s.options.mouseTracking ? stopMouseTracking(s.id) : [],
-    offset
-  )
-  const keys = applyTimelineOffset(
-    s.options.keyTracking ? stopKeyTracking(s.id) : [],
-    offset
-  )
-  await new Promise<void>((resolve) => s.stream.end(resolve))
-  if (s.cameraStream) await new Promise<void>((resolve) => s.cameraStream!.end(resolve))
-  if (s.micStream) await new Promise<void>((resolve) => s.micStream!.end(resolve))
-  if (s.systemStream) await new Promise<void>((resolve) => s.systemStream!.end(resolve))
+  const rawMouse = s.options.mouseTracking ? stopMouseTracking(s.id) : []
+  const rawKeys = s.options.keyTracking ? stopKeyTracking(s.id) : []
+  const mouse = applyTimelineOffset(rawMouse, offset)
+  const keys = applyTimelineOffset(rawKeys, offset)
+  const outputs = [s.stream, s.cameraStream, s.micStream, s.systemStream]
+    .filter((stream): stream is NonNullable<typeof stream> => stream !== null)
+  const closed = await Promise.allSettled(outputs.map(async (stream) => {
+    const completion = finished(stream)
+    stream.end()
+    await completion
+  }))
+  const failed = closed.find((result): result is PromiseRejectedResult => result.status === 'rejected')
+  if (failed) throw new Error(`录制文件写入失败，原始文件保留在 ${s.dir}：${String(failed.reason)}`)
+  writeFileSync(join(s.dir, 'mouse.json'), JSON.stringify(rawMouse), 'utf8')
+  writeFileSync(join(s.dir, 'keys.json'), JSON.stringify(rawKeys), 'utf8')
   const { videoPath, info, cameraMp4, hasMicTrack, hasSystemTrack } = await finalizeFiles({
     dir: s.dir,
     webmPath: s.webmPath,
@@ -527,7 +539,9 @@ export async function stopSession(sessionId: string): Promise<ProjectMeta | null
  */
 export async function finalizeActiveSessionsForQuit(): Promise<void> {
   const sessions = Array.from(active.values())
-  await Promise.all(sessions.map((s) => finalizeActiveSession(s).catch(() => {})))
+  await Promise.all(sessions.map((s) => finalizeActiveSession(s).catch((error) => {
+    console.error(`录制保存失败，原始文件保留在 ${s.dir}：`, error)
+  })))
 }
 
 function tryReadSidecar<T>(path: string, fallback: T): T {
@@ -616,10 +630,8 @@ export async function recoverOrphanedSessions(): Promise<void> {
         hasMicTrack,
         hasSystemTrack
       })
-    } catch {
-      // Never let a single broken orphan block startup; clear the marker so we
-      // do not retry it on every launch.
-      rmSync(markerPath, { force: true })
+    } catch (error) {
+      console.error(`录制恢复失败，原始文件保留在 ${dir}：`, error)
     }
   }
 }
