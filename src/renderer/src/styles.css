@@ -174,6 +174,8 @@ body {
 .cut-region { position: absolute; top: 0; bottom: 0; background: repeating-linear-gradient(45deg, rgba(239,68,68,.35), rgba(239,68,68,.35) 6px, rgba(239,68,68,.15) 6px, rgba(239,68,68,.15) 12px); cursor: pointer; }
 .cut-region:hover { background: rgba(239,68,68,.55); }
 .timeline-sel { position: absolute; top: 0; bottom: 0; background: rgba(91,140,255,.25); border: 1px dashed rgba(91,140,255,.8); pointer-events: none; }
-.editor-toolbar { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-bottom: 1px solid var(--border); background: var(--bg-2); }
-.editor-toolbar .sep { width: 1px; height: 18px; background: var(--border); margin: 0 4px; }
+.timeline-controls { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; min-width: 0; }
+.timeline-controls .btn { flex-shrink: 0; }
+.timeline-controls .sep { width: 1px; height: 18px; background: var(--border); margin: 0 2px; flex-shrink: 0; }
+.control-hint { color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .mask-hint { position: absolute; top: 8px; left: 50%; transform: translateX(-50%); background: rgba(0,0,0,.6); color: #fff; font-size: 11px; padding: 4px 10px; border-radius: 999px; pointer-events: none; z-index: 4; }

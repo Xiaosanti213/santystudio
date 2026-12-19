@@ -786,27 +786,9 @@ export default function Editor(): JSX.Element {
 
   return (
     <div className="editor">
-      <div className="editor-toolbar">
-        <button className="btn ghost" onClick={() => useHistory.getState().undo()} disabled={!canUndo} title="撤销 (Ctrl+Z)">↶ 撤销</button>
-        <button className="btn ghost" onClick={() => useHistory.getState().redo()} disabled={!canRedo} title="重做 (Ctrl+Shift+Z)">↷ 重做</button>
-        <span className="sep" />
-        <button className={`btn ${editingMasks ? 'primary' : ''}`} onClick={() => { setEditingMasks((v) => !v); setSelectedMask(null) }}>
-          {editingMasks ? '✓ 框选蒙版中' : '🖱 在预览上框选蒙版'}
-        </button>
-        {editingMasks && <span style={{ fontSize: 12, color: 'var(--muted)' }}>在画面上拖动创建，拖动手柄缩放，点击选中</span>}
-        <span className="sep" />
-        <button className="btn primary" onClick={() => setPlaying((p) => !p)} title="播放/暂停（空格键）">
-          {playing ? '⏸ 暂停' : '▶ 播放'}
-        </button>
-        <button className="btn" onClick={() => seekBy(-5)} title="后退 5 秒（← 键）">⏪ 5s</button>
-        <button className="btn" onClick={() => seekBy(5)} title="快进 5 秒（→ 键）">5s ⏩</button>
-        <button className="btn" onClick={() => { setPlaying(false); setCurrentTime(0) }} title="回到开头（Home 键）">⏮ 开头</button>
-        <span style={{ fontVariantNumeric: 'tabular-nums', color: 'var(--muted)', fontSize: 13, fontWeight: 600 }}>
-          {fmtTime(currentTime)} / {fmtTime(duration)}
-        </span>
-      </div>
       <div className="editor-body">
         <div className="preview-area" style={{ position: 'relative' }}>
+          {editingMasks && <div className="mask-hint">在画面上拖动创建，拖动手柄缩放，点击选中</div>}
           <Preview
             src={project.videoPath}
             cameraSrc={project.cameraPath}
@@ -1642,7 +1624,18 @@ export default function Editor(): JSX.Element {
         </aside>
       </div>
       <div className="timeline-area">
-        <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 8 }}>
+        <div className="timeline-controls">
+          <button className="btn ghost" onClick={() => useHistory.getState().undo()} disabled={!canUndo} title="撤销 (Ctrl+Z)">↶ 撤销</button>
+          <button className="btn ghost" onClick={() => useHistory.getState().redo()} disabled={!canRedo} title="重做 (Ctrl+Shift+Z)">↷ 重做</button>
+          <span className="sep" />
+          <button
+            className={`btn ${editingMasks ? 'primary' : ''}`}
+            onClick={() => { setEditingMasks((v) => !v); setSelectedMask(null) }}
+            title="在预览画面上拖动创建蒙版"
+          >
+            {editingMasks ? '✓ 框选蒙版中' : '🖱 框选蒙版'}
+          </button>
+          <span className="sep" />
           <button
             className="btn primary"
             style={{ minWidth: 96, fontSize: 14 }}
@@ -1660,10 +1653,10 @@ export default function Editor(): JSX.Element {
           >
             ⏮ 开头
           </button>
-          <span style={{ fontVariantNumeric: 'tabular-nums', color: 'var(--muted)', fontWeight: 600 }}>
+          <span style={{ fontVariantNumeric: 'tabular-nums', color: 'var(--muted)', fontWeight: 600, whiteSpace: 'nowrap' }}>
             {fmtTime(currentTime)} / {fmtTime(duration)}
           </span>
-          <span style={{ marginLeft: 'auto', color: 'var(--muted)', fontSize: 12 }}>
+          <span className="control-hint" style={{ marginLeft: 'auto' }}>
             空格=播放/暂停 · ←/→=±5s · 点刻度尺/视频轨道=跳转 · 拖拽视频轨道=剪辑 · 双击缩放轨道=关键帧
           </span>
         </div>
