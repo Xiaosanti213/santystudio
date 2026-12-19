@@ -376,4 +376,20 @@ A：检查「设置」中的 API Key / Base URL / 模型，或确认环境变量
 
 本项目源码基于 [MIT](./LICENSE) 协议开源。
 
-> 打包分发时附带的 FFmpeg 二进制（`ffmpeg-static` 提供）为 GPLv3 构建（含 `--enable-gpl`，静态链接 libx264 / libx265 / libmp3lame 等）。本项目仅通过独立子进程调用 FFmpeg，不与之编译链接，属于 GPL 意义上的「mere aggregation」，其许可不传染本项目源码。分发应用二进制时，请保留 FFmpeg 及其 GPL 依赖的许可证声明。
+### 随附的第三方二进制（重要）
+
+发行包内 `Contents/Resources/app.asar.unpacked/node_modules/ffmpeg-static/ffmpeg` 是一个**独立的 FFmpeg 8.0 可执行文件**，按 **GPL-3.0-or-later** 授权。本项目仅通过 `src/main/ffmpeg.ts` 的 `resolveFfmpeg()` 以独立子进程 `spawn` 调用它（命令行参数 + stdout/stderr），不与之编译链接，属于 GPL 意义上的「mere aggregation」，其许可不传染本项目 MIT 源码；但分发该 GPL 二进制本身须按 GPLv3 §4/§6 随附许可文本与对应源码获取方式。完整声明见 [`licenses/THIRD-PARTY-NOTICES.md`](./licenses/THIRD-PARTY-NOTICES.md)。
+
+| 项 | 值 |
+| --- | --- |
+| 来源 | `https://github.com/ncryptedV1/ffmpeg-static/releases/download/b8.0.1/ffmpeg-darwin-arm64`（arm64）/ `…-darwin-x64`（x64），由 `scripts/ensure-ffmpeg.cjs` 的 `afterPack` 钩子按架构下载并做 sha256 校验后注入；**不是** npm 包 `ffmpeg-static` 自带的二进制 |
+| sha256（arm64） | `77d2c853f431318d55ec02676d9b2f185ebfdddb9f7677a251fbe453affe025a` |
+| sha256（x64） | `430d60fbf419dab28daee9b679e7929a31ee9bae53f6e42e8ae26b725584290f` |
+| 构建配置 | `--enable-gpl --enable-libx264 --enable-libx265 --enable-libvmaf --enable-libass …`（`ffmpeg -version` 可复核） |
+| 随包许可文本 | 二进制同目录的 `COPYING.GPLv3`、上游 `darwin-*.LICENSE` / `darwin-*.README`；`Contents/Resources/licenses/` 下有 GPLv3 全文与第三方声明副本 |
+
+因启用 `--enable-gpl` 与 `libx264`（GPL v2+），并组合需 `--enable-version3` 的 `libvmaf`（Apache-2.0），该二进制整体为 GPLv3。
+
+**对应源码（GPLv3 §6）**：FFmpeg 8.0 及其依赖库源码见 <https://ffmpeg.org/download.html> / <https://git.ffmpeg.org/ffmpeg.git>；本二进制的构建配置与上游许可材料见上述 release 页面及包内 `.LICENSE` / `.README`。自本版本发布起至少三年内，可通过本仓库 Issues 索取用于重建该二进制的完整构建脚本与配置（written offer，GPLv3 §6(b)）。
+
+MIT 许可证不适用于该 FFmpeg 二进制；本发行物不对其附加任何额外限制。
